@@ -1,0 +1,27 @@
+# ==============================================================================
+# Same Dream - Local Machine Configuration Template
+# Copy this file to `local.properties` (git-ignored) and fill in your values.
+# ==============================================================================
+
+# Optional HTTP/HTTPS proxy injected automatically into Gradle (settings.gradle.kts)
+# http.proxyHost=127.0.0.1
+# http.proxyPort=8080
+# https.proxyHost=127.0.0.1
+# https.proxyPort=8080
+# http.nonProxyHosts=localhost|127.0.0.1
+
+# Fallback server URL compiled into Compose Web client (AppBuildConfig.DEFAULT_SERVER_URL)
+# When served over http/https, the web app automatically uses window.location.origin.
+samedream.defaultServerUrl=http://localhost:8080
+
+# Local Ktor server runtime settings (injected into `:server:run`)
+samedream.server.port=8080
+samedream.server.dbPath=samedream_levels.db
+# Comma-separated extra CORS allowed hosts for Ktor server (e.g. play.example.com)
+samedream.server.allowedHosts=
+
+# Optional Cloudflare Worker deployment settings (read by deploy/cloudflare-web/cloudflare.config.ts)
+cloudflare.workerName=samedream-web
+# Comma-separated custom domains (leave blank to deploy to *.workers.dev)
+cloudflare.domain=
+cloudflare.workersDev=true
