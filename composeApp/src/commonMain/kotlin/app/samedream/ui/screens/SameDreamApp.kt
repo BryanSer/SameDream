@@ -40,6 +40,8 @@ import app.samedream.ui.components.FurnitureCatalogDialog
 import app.samedream.ui.components.RandomLevelConfigPanel
 import app.samedream.ui.components.TabletopFurnitureSupplyPanel
 import app.samedream.ui.platform.ShareLinkCodec
+import app.samedream.ui.platform.buildAgentGuideUrl
+import app.samedream.ui.platform.buildAgentInviteUrl
 import app.samedream.ui.platform.buildInviteUrl
 import app.samedream.ui.platform.copyTextToClipboard
 import app.samedream.ui.platform.defaultServerBaseUrl
@@ -280,6 +282,11 @@ fun SameDreamApp(
                                 copyTextToClipboard(link)
                                 controller.showInfo("已复制邀请链接：$link")
                             },
+                            onCopyAgentInviteLink = { code ->
+                                val link = buildAgentInviteUrl(code)
+                                copyTextToClipboard(link)
+                                controller.showInfo("已复制 AI 邀请链接：$link（发给任意 AI 即可直接加入本局）")
+                            },
                             onStartOnlineMatch = controller::startOnlineMatch,
                             onSetPreviewAction = controller::setPreviewAction,
                             onConfirmPreviewAction = controller::confirmPreviewAction,
@@ -500,6 +507,15 @@ private fun LobbyScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    OutlinedButton(
+                        onClick = { openExternalUrl(buildAgentGuideUrl()) },
+                        colors = E3ButtonStyles.secondaryColors(),
+                        border = E3ButtonStyles.secondaryBorder(true),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp),
+                    ) {
+                        Text("AI 联机接入", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
                     OutlinedButton(
                         onClick = { openExternalUrl("https://creativecommons.org/licenses/by-sa/4.0/deed.zh-hans") },
                         colors = E3ButtonStyles.secondaryColors(),
@@ -1100,6 +1116,7 @@ private fun GamePlayScreen(
     onRestartTutorial: () -> Unit,
     onOpenStudioFromTutorial: () -> Unit,
     onCopyInviteLink: (String) -> Unit,
+    onCopyAgentInviteLink: (String) -> Unit,
     onStartOnlineMatch: () -> Unit,
     onSetPreviewAction: (PlayerAction?) -> Unit,
     onConfirmPreviewAction: () -> Unit,
@@ -1470,6 +1487,7 @@ private fun GamePlayScreen(
                             selectedCarSlot = selectedCarSlot,
                             previewAction = previewAction,
                             onCopyInviteLink = { onCopyInviteLink(view.roomCode) },
+                            onCopyAgentInviteLink = { onCopyAgentInviteLink(view.roomCode) },
                             onStartOnlineMatch = onStartOnlineMatch,
                             onSetPreviewAction = onSetPreviewAction,
                             onConfirmPreviewAction = {
@@ -1589,6 +1607,7 @@ private fun GamePlayScreen(
                         selectedCarSlot = selectedCarSlot,
                         previewAction = previewAction,
                         onCopyInviteLink = { onCopyInviteLink(view.roomCode) },
+                        onCopyAgentInviteLink = { onCopyAgentInviteLink(view.roomCode) },
                         onStartOnlineMatch = onStartOnlineMatch,
                         onSetPreviewAction = onSetPreviewAction,
                         onConfirmPreviewAction = {
@@ -1751,6 +1770,7 @@ private fun ActionControlBar(
     selectedCarSlot: Pair<CarZone, Int>?,
     previewAction: PlayerAction?,
     onCopyInviteLink: () -> Unit,
+    onCopyAgentInviteLink: () -> Unit,
     onStartOnlineMatch: () -> Unit,
     onSetPreviewAction: (PlayerAction?) -> Unit,
     onConfirmPreviewAction: () -> Unit,
@@ -1785,22 +1805,31 @@ private fun ActionControlBar(
                         colors = E3ButtonStyles.secondaryColors(),
                         border = E3ButtonStyles.secondaryBorder(true),
                         modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                     ) {
-                        Text("复制邀请链接", fontSize = if (isCompact) 12.sp else 13.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                        Text("邀请好友", fontSize = if (isCompact) 11.5.sp else 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = onCopyAgentInviteLink,
+                        colors = E3ButtonStyles.secondaryColors(),
+                        border = BorderStroke(1.5.dp, E3Colors.ComparePurple),
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    ) {
+                        Text("邀请 AI 加入", fontSize = if (isCompact) 11.5.sp else 13.sp, fontWeight = FontWeight.Bold, color = E3Colors.ComparePurple, maxLines = 1, softWrap = false)
                     }
                     if (isHost) {
                         Button(
                             onClick = onStartOnlineMatch,
                             enabled = enoughPlayers,
                             colors = E3ButtonStyles.primaryColors(E3Colors.MintGreen),
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1.1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         ) {
-                            Text(if (enoughPlayers) "开始联机对局" else "等待好友加入...", fontSize = if (isCompact) 12.sp else 13.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                            Text(if (enoughPlayers) "开始联机对局" else "等待加入...", fontSize = if (isCompact) 11.5.sp else 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                         }
                     } else {
-                        Text("等待房主开始...", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = E3Colors.MutedBrown)
+                        Text("等待房主开始...", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = E3Colors.MutedBrown)
                     }
                 }
             }

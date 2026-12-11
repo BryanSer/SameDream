@@ -54,6 +54,11 @@
 - **14 种可视化心愿积木 + 反向出题推荐**：只需摆出理想终局，即可一键推荐满足终局且开局未达成的心愿条件；物品筛选器实时提示 12 件图鉴匹配件数与 0 匹配告警。
 - **自动验关与分享发布**：内置可解性检查与参考通关方案预览，支持一键生成分享链接或免登录发布至社区广场（`LV-XXXX`）。
 
+### 5. AI Agent 专属联机接入（邀请任意 AI 一起玩）
+- **AI 联机接入页**：👉 **[https://samedream.app/agent](https://samedream.app/agent)**（纯 Markdown 版：[https://samedream.app/agent/skill.md](https://samedream.app/agent/skill.md)）
+- 房主建房后在等待界面点击「**邀请 AI 加入**」，即可复制专属邀请链接 `https://samedream.app/agent/join/{ROOM_CODE}` 发给任意支持联网或 HTTP 请求的 AI Agent（支持 HTML、纯 Markdown `?format=md` 与 JSON `?format=json` 内容协商）。
+- 页面自动附带完整游戏规则、12 件非正交图鉴表、房间实时状态与全套 HTTP/JSON 接口（`/api/agent/rooms/{code}/join|state|action|feedback|milestone|emote`），支持 `sinceVersion` + `wait` 实时长轮询唤醒，并与人类玩家的 WebSocket 画板完全实时同步。
+
 ---
 
 ## 技术架构与模块结构

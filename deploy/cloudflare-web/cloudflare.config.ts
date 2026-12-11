@@ -45,7 +45,7 @@ export default {
     ...(domains.length > 0 ? { domains } : {}),
     assets: {
       notFoundHandling: "single-page-application",
-      runWorkerFirst: ["/api/*", "/ws/*"],
+      runWorkerFirst: ["/api/*", "/ws/*", "/agent", "/agent/*"],
     },
     env: {
       ASSETS: { type: "assets" },

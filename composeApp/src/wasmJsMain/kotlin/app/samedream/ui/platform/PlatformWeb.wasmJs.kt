@@ -12,6 +12,16 @@ actual fun buildInviteUrl(roomCode: String): String {
     return "$origin/#/join/$roomCode"
 }
 
+actual fun buildAgentInviteUrl(roomCode: String): String {
+    val origin = defaultServerBaseUrl().trimEnd('/')
+    return "$origin/agent/join/$roomCode"
+}
+
+actual fun buildAgentGuideUrl(): String {
+    val origin = defaultServerBaseUrl().trimEnd('/')
+    return "$origin/agent"
+}
+
 actual fun buildImportUrl(encodedPayload: String): String {
     val origin = defaultServerBaseUrl().trimEnd('/')
     return "$origin/#/import?d=$encodedPayload"

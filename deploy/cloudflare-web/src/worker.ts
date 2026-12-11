@@ -1,5 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { SameDreamEngineBridge } from "./engine/samedream-shared-core.mjs";
+import {
+  AgentRoomSummary,
+  FURNITURE_CATALOG_12,
+  buildAgentCatalogPayload,
+  fixedColorFor,
+  renderAgentHtml,
+  renderAgentMarkdown,
+} from "./agent-guide";
 
 const bridge = SameDreamEngineBridge.getInstance();
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -21,8 +29,91 @@ function randomId(prefix: string): string {
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-  "access-control-allow-headers": "Content-Type",
+  "access-control-allow-headers": "Content-Type, Authorization",
 };
+
+const HTTP_AGENT_ONLINE_TTL_MS = 120_000;
+const VALID_EMOTES = new Set(["THINKING", "CONFLICTED", "PANIC", "CELEBRATE"]);
+const VALID_REACTIONS = new Set(["LOVE", "FROWN", "NEUTRAL"]);
+const ALL_ROOMS = ["BEDROOM", "BATHROOM", "LIVING_ROOM", "KITCHEN"] as const;
+const ALL_COLORS = ["RED", "BLUE", "YELLOW", "GREEN"] as const;
+const ALL_SLOTS = ["WALL_HANGING", "CURIO", "LAMP"] as const;
+
+function slotKeyOf(slot: string): string {
+  if (slot === "WALL_HANGING") return "wallHanging";
+  if (slot === "CURIO") return "curio";
+  return "lamp";
+}
+
+function normalizeAgentAction(raw: any): { ok: true; action: any } | { ok: false; error: string } {
+  if (!raw || typeof raw !== "object" || typeof raw.type !== "string") {
+    return { ok: false, error: "action 必须是包含 type 字段的对象" };
+  }
+  const type = raw.type.toUpperCase();
+  if (type === "PAINT") {
+    const col = String(raw.newColor ?? raw.color ?? "").toUpperCase();
+    if (!col) return { ok: false, error: "PAINT 缺少 newColor (或 color) 字段" };
+    return {
+      ok: true,
+      action: {
+        type: "PAINT",
+        room: String(raw.room ?? "").toUpperCase(),
+        newColor: col,
+      },
+    };
+  }
+  if (type === "MOVE_CHILD") {
+    return {
+      ok: true,
+      action: {
+        type: "MOVE_CHILD",
+        toRoom: String(raw.toRoom ?? raw.room ?? "").toUpperCase(),
+      },
+    };
+  }
+  if (type === "ADD" || type === "SWAP") {
+    const itemField = type === "ADD" ? "item" : "newItem";
+    const srcItem = raw[itemField] ?? raw.item ?? (raw.slot && raw.style ? { type: raw.slot, style: raw.style, color: raw.color } : null);
+    if (!srcItem || typeof srcItem.type !== "string" || typeof srcItem.style !== "string") {
+      return {
+        ok: false,
+        error: `${type} 需要提供 ${itemField}: { type: WALL_HANGING|CURIO|LAMP, style: MODERN|ANTIQUE|RETRO|UNUSUAL }`,
+      };
+    }
+    const iType = srcItem.type.toUpperCase();
+    const iStyle = srcItem.style.toUpperCase();
+    const expectedColor = fixedColorFor(iType, iStyle);
+    if (!expectedColor) {
+      return {
+        ok: false,
+        error: `无效的家具类别或风格 (${iType}, ${iStyle})。请参考 GET /api/agent/catalog 的 12 件固定图鉴。`,
+      };
+    }
+    if (srcItem.color && String(srcItem.color).toUpperCase() !== expectedColor) {
+      const validRow = FURNITURE_CATALOG_12.filter((x) => x.type === iType)
+        .map((x) => `${x.style}=${x.color}`)
+        .join(", ");
+      return {
+        ok: false,
+        error: `12 件非正交图鉴中 (${iType}, ${iStyle}) 的唯一合法颜色是 ${expectedColor}，不能设为 ${srcItem.color}。该槽位 4 种合法搭配：${validRow}`,
+      };
+    }
+    return {
+      ok: true,
+      action: {
+        type,
+        room: String(raw.room ?? "").toUpperCase(),
+        [itemField]: {
+          type: iType,
+          style: iStyle,
+          color: expectedColor,
+          isGift: false,
+        },
+      },
+    };
+  }
+  return { ok: true, action: { ...raw, type } };
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   const text = typeof body === "string" ? body : JSON.stringify(body);
@@ -175,12 +266,17 @@ export class LevelCatalogDurableObject extends DurableObject<Env> {
 export class RoomDurableObject extends DurableObject<Env> {
   private stateJson: string | null = null;
   private tokenMap: Record<string, string> = {};
+  private httpAgentLastSeen: Record<string, number> = {};
+  private recentEmotes: Array<{ id: number; playerId: string; nickname: string; emote: string; atMs: number }> = [];
+  private nextEmoteId = 1;
+  private stateWaiters: Set<() => void> = new Set();
   private loaded = false;
 
   private async ensureLoaded() {
     if (this.loaded) return;
     this.stateJson = (await this.ctx.storage.get<string>("stateJson")) ?? null;
     this.tokenMap = (await this.ctx.storage.get<Record<string, string>>("tokenMap")) ?? {};
+    this.httpAgentLastSeen = (await this.ctx.storage.get<Record<string, number>>("httpAgentLastSeen")) ?? {};
     this.loaded = true;
   }
 
@@ -189,6 +285,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       await this.ctx.storage.put("stateJson", this.stateJson);
     }
     await this.ctx.storage.put("tokenMap", this.tokenMap);
+    await this.ctx.storage.put("httpAgentLastSeen", this.httpAgentLastSeen);
   }
 
   private getStateObj(): any | null {
@@ -199,11 +296,28 @@ export class RoomDurableObject extends DurableObject<Env> {
     this.stateJson = JSON.stringify(obj);
   }
 
+  private notifyWaiters() {
+    for (const wake of this.stateWaiters) {
+      try {
+        wake();
+      } catch {
+        // ignore
+      }
+    }
+    this.stateWaiters.clear();
+  }
+
   private getConnectedPlayerIds(): Set<string> {
     const ids = new Set<string>();
     for (const ws of this.ctx.getWebSockets()) {
       const tags = this.ctx.getTags(ws);
       if (tags.length > 0) ids.add(tags[0]);
+    }
+    const now = Date.now();
+    for (const [pid, ts] of Object.entries(this.httpAgentLastSeen)) {
+      if (now - ts < HTTP_AGENT_ONLINE_TTL_MS) {
+        ids.add(pid);
+      }
     }
     return ids;
   }
@@ -225,6 +339,248 @@ export class RoomDurableObject extends DurableObject<Env> {
       if (!pid) continue;
       this.sendSnapshotToSocket(ws, pid);
     }
+    this.notifyWaiters();
+  }
+
+  private broadcastEmote(playerId: string, nickname: string, emote: string) {
+    this.recentEmotes = [
+      ...this.recentEmotes.slice(-7),
+      { id: this.nextEmoteId++, playerId, nickname, emote, atMs: Date.now() },
+    ];
+    const payload = JSON.stringify({
+      type: "EMOTE_BROADCAST",
+      playerId,
+      nickname,
+      emote,
+    });
+    for (const sock of this.ctx.getWebSockets()) {
+      try {
+        sock.send(payload);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private extractToken(request: Request, url: URL, bodyToken?: unknown): string {
+    const q = url.searchParams.get("token");
+    if (q) return q;
+    const auth = request.headers.get("authorization") ?? "";
+    if (auth.toLowerCase().startsWith("bearer ")) {
+      return auth.slice(7).trim();
+    }
+    if (typeof bodyToken === "string" && bodyToken.trim()) return bodyToken.trim();
+    return "";
+  }
+
+  private buildPublicRoomSummary(roomCode: string): AgentRoomSummary {
+    const st = this.getStateObj();
+    if (!st) {
+      return { roomCode, exists: false };
+    }
+    this.syncConnectedFlags();
+    const fresh = this.getStateObj();
+    return {
+      roomCode: fresh.roomCode,
+      exists: true,
+      phase: fresh.phase,
+      round: fresh.round,
+      maxRounds: fresh.level?.victoryConfig?.maxRounds ?? 30,
+      levelTitle: fresh.level?.meta?.title ?? "同梦对局",
+      levelDescription: fresh.level?.meta?.description ?? "",
+      minPlayers: fresh.level?.meta?.minPlayers ?? 2,
+      maxPlayers: fresh.level?.meta?.maxPlayers ?? 2,
+      players: (fresh.players ?? []).map((p: any) => ({
+        nickname: p.nickname,
+        seatIndex: p.seatIndex,
+        isConnected: Boolean(p.isConnected),
+        isHost: p.playerId === fresh.hostPlayerId,
+      })),
+      allowedActions: fresh.level?.victoryConfig?.allowedActions ?? [],
+      specialRules: fresh.level?.victoryConfig?.specialRules ?? {},
+    };
+  }
+
+  private buildAgentView(playerId: string) {
+    if (!this.stateJson) return null;
+    this.syncConnectedFlags();
+    const view = JSON.parse(bridge.projectForPlayerJson(this.stateJson, playerId));
+    const me = (view.players ?? []).find((p: any) => p.playerId === playerId);
+    const activePlayer = (view.players ?? []).find((p: any) => p.seatIndex === view.activeSeatIndex);
+    const isHost = view.hostPlayerId === playerId;
+    const isMyTurn = view.phase === "PLAYING_ACTION" && activePlayer?.playerId === playerId;
+    const canGiveFeedback =
+      view.phase === "AWAITING_FEEDBACK" && activePlayer?.playerId !== playerId && me?.hasSubmittedFeedback === false;
+    const canShareMilestone = view.phase === "MILESTONE_SHARE" && me?.hasSubmittedMilestone === false;
+    const minPlayers = view.levelMeta?.minPlayers ?? 2;
+    const maxPlayers = view.levelMeta?.maxPlayers ?? 2;
+    const enoughPlayers = (view.players?.length ?? 0) >= minPlayers && (view.players?.length ?? 0) <= maxPlayers;
+
+    let nextRequiredAction = "WAIT_FOR_OTHER_TURN";
+    let instructions = "Wait for other players using GET /state with sinceVersion & wait.";
+    if (view.phase === "LOBBY") {
+      if (isHost && enoughPlayers) {
+        nextRequiredAction = "START_GAME";
+        instructions = "Enough players have joined! Call POST /start to begin the match.";
+      } else {
+        nextRequiredAction = "WAIT_IN_LOBBY";
+        instructions = `Waiting in lobby (${view.players?.length ?? 0}/${maxPlayers} players). Long-poll GET /state with sinceVersion=${view.version}&wait=20.`;
+      }
+    } else if (view.phase === "VICTORY") {
+      nextRequiredAction = "GAME_OVER_VICTORY";
+      instructions = "Victory! All roommates' secret conditions are simultaneously satisfied.";
+    } else if (view.phase === "DEFEAT") {
+      nextRequiredAction = "GAME_OVER_DEFEAT";
+      instructions = "Defeat: max rounds reached before all conditions were satisfied. Review postGameAllCards.";
+    } else if (isMyTurn) {
+      nextRequiredAction = "SUBMIT_ACTION";
+      instructions = "It is your turn! Submit one legal action via POST /action with expectedVersion=" + view.version + ".";
+    } else if (canGiveFeedback) {
+      nextRequiredAction = "SUBMIT_FEEDBACK";
+      instructions =
+        "A teammate just acted! Check the delta on your mySecretConditions and submit LOVE, FROWN, or NEUTRAL via POST /feedback.";
+    } else if (view.phase === "AWAITING_FEEDBACK") {
+      nextRequiredAction = "WAIT_FOR_FEEDBACK";
+      instructions = "Waiting for teammates to submit feedback on the latest action. Long-poll GET /state.";
+    } else if (canShareMilestone) {
+      nextRequiredAction = "SUBMIT_MILESTONE_SHARE";
+      const is2p = view.victoryConfig?.milestone?.type === "HEART_TO_HEART";
+      instructions = is2p
+        ? "Milestone Share! Pick 1 conditionId from mySecretConditions and POST /milestone with targetPlayerId=null."
+        : "House Meeting! Pick 1 conditionId from mySecretConditions and a teammate playerId, then POST /milestone.";
+    } else if (view.phase === "MILESTONE_SHARE") {
+      nextRequiredAction = "WAIT_FOR_MILESTONE";
+      instructions = "Waiting for other roommates to finish sharing a condition. Long-poll GET /state.";
+    }
+
+    const rawRooms = view.house?.rooms ?? {};
+    const cleanRooms: Record<string, any> = {};
+    for (const r of ALL_ROOMS) {
+      const rm = rawRooms[r] ?? {};
+      cleanRooms[r] = {
+        wallColor: rm.wallColor,
+        WALL_HANGING: rm.wallHanging ?? null,
+        CURIO: rm.curio ?? null,
+        LAMP: rm.lamp ?? null,
+      };
+    }
+
+    // Build concise legalActionSummary when it is the agent's turn
+    let legalActionSummary: any = null;
+    if (isMyTurn) {
+      const allowed = new Set<string>(view.victoryConfig?.allowedActions ?? []);
+      const sr = view.victoryConfig?.specialRules ?? {};
+      const paintOptions: Record<string, string[]> = {};
+      const emptySlots: Array<{ room: string; slot: string }> = [];
+      const occupiedNonGiftSlots: Array<{ room: string; slot: string; current: any }> = [];
+      const giftMoves: Array<{ fromRoom: string; slot: string; validToRooms: string[] }> = [];
+
+      for (const r of ALL_ROOMS) {
+        const rm = rawRooms[r] ?? {};
+        if (allowed.has("PAINT")) {
+          paintOptions[r] = ALL_COLORS.filter((c) => c !== rm.wallColor);
+        }
+        for (const s of ALL_SLOTS) {
+          const item = rm[slotKeyOf(s)] ?? null;
+          if (!item) {
+            emptySlots.push({ room: r, slot: s });
+          } else if (item.isGift) {
+            if (allowed.has("MOVE_GIFT")) {
+              const validToRooms = ALL_ROOMS.filter((dest) => dest !== r && !(rawRooms[dest]?.[slotKeyOf(s)]));
+              giftMoves.push({ fromRoom: r, slot: s, validToRooms });
+            }
+          } else {
+            occupiedNonGiftSlots.push({ room: r, slot: s, current: item });
+          }
+        }
+      }
+
+      const carCabin: any[] = view.house?.carCabin ?? [];
+      const carRoof: any[] = view.house?.carRoof ?? [];
+      legalActionSummary = {
+        canPaint: allowed.has("PAINT"),
+        paintOptionsByRoom: paintOptions,
+        canAdd: allowed.has("ADD"),
+        emptySlots: allowed.has("ADD") ? emptySlots : [],
+        canSwap: allowed.has("SWAP"),
+        canRemove: allowed.has("REMOVE"),
+        occupiedNonGiftSlots,
+        canPass: Boolean(me?.isFulfilled && view.victoryConfig?.allowPassWhenFulfilled && allowed.has("PASS")),
+        giftMoves: sr.enableGifts ? giftMoves : [],
+        car: sr.enableCar
+          ? {
+              canLoadToCabin: allowed.has("LOAD_TO_CAR") && carCabin.length < (sr.carCabinCapacity ?? 2),
+              canLoadToRoof: allowed.has("LOAD_TO_CAR") && carRoof.length < (sr.carRoofCapacity ?? 2),
+              canUnloadFromCar: allowed.has("UNLOAD_FROM_CAR") && (carCabin.length > 0 || carRoof.length > 0),
+            }
+          : null,
+        childMoveTargets:
+          sr.enableChild && view.house?.childRoom && allowed.has("MOVE_CHILD")
+            ? ALL_ROOMS.filter((r) => r !== view.house.childRoom)
+            : [],
+      };
+    }
+
+    return {
+      ok: true,
+      roomCode: view.roomCode,
+      version: view.version,
+      phase: view.phase,
+      round: view.round,
+      maxRounds: view.victoryConfig?.maxRounds ?? 30,
+      remainingHeartTokens: view.remainingHeartTokens,
+      you: {
+        playerId,
+        nickname: me?.nickname ?? "",
+        seatIndex: me?.seatIndex ?? 0,
+        isHost,
+        isFulfilled: Boolean(me?.isFulfilled),
+        isMyTurn,
+        canGiveFeedback,
+        canShareMilestone,
+      },
+      nextRequiredAction,
+      instructions,
+      levelMeta: view.levelMeta,
+      rules: view.victoryConfig,
+      players: (view.players ?? []).map((p: any) => ({
+        playerId: p.playerId,
+        nickname: p.nickname,
+        seatIndex: p.seatIndex,
+        isHost: p.playerId === view.hostPlayerId,
+        isActiveTurn: p.seatIndex === view.activeSeatIndex && view.phase !== "LOBBY",
+        isConnected: Boolean(p.isConnected),
+        isFulfilled: Boolean(p.isFulfilled),
+        hasSubmittedFeedback: Boolean(p.hasSubmittedFeedback),
+        hasSubmittedMilestone: Boolean(p.hasSubmittedMilestone),
+      })),
+      house: {
+        rooms: cleanRooms,
+        carCabin: view.house?.carCabin ?? [],
+        carRoof: view.house?.carRoof ?? [],
+        childRoom: view.house?.childRoom ?? null,
+      },
+      mySecretConditions: (view.myConditions ?? []).map((c: any) => ({
+        conditionId: c.conditionId,
+        text: c.formattedTextZh,
+        isSatisfied: Boolean(c.isSatisfied),
+        progress: c.progressBadge,
+        delta: c.delta,
+      })),
+      knownTeammateConditions: (view.knownTeammateConditions ?? []).map((c: any) => ({
+        conditionId: c.conditionId,
+        ownerPlayerId: c.ownerPlayerId,
+        ownerName: c.ownerName,
+        visibility: c.visibility,
+        text: c.formattedTextZh,
+        isSatisfied: Boolean(c.isSatisfied),
+        progress: c.progressBadge,
+      })),
+      recentHistory: (view.history ?? []).slice(-10),
+      recentEmotes: this.recentEmotes,
+      postGameAllCards: view.postGameAllCards ?? null,
+      legalActionSummary,
+    };
   }
 
   private sendSnapshotToSocket(ws: WebSocket, playerId: string) {
@@ -250,7 +606,8 @@ export class RoomDurableObject extends DurableObject<Env> {
     const url = new URL(request.url);
 
     // 1. Create room inside this Durable Object
-    if (url.pathname === "/create" && request.method === "POST") {
+    if ((url.pathname === "/create" || url.pathname === "/agent/create") && request.method === "POST") {
+      const isAgentCreate = url.pathname === "/agent/create";
       const req = (await request.json()) as {
         roomCode: string;
         nickname?: string;
@@ -258,7 +615,7 @@ export class RoomDurableObject extends DurableObject<Env> {
         customLevel?: unknown | null;
         turnTimeoutSec?: number | null;
       };
-      const nick = (req.nickname ?? "").trim().slice(0, 16) || "室友房主";
+      const nick = (req.nickname ?? "").trim().slice(0, 16) || (isAgentCreate ? "AI房主" : "室友房主");
       const hostId = randomId("p_");
       const token = randomId("t_");
       const customJson = req.customLevel ? JSON.stringify(req.customLevel) : null;
@@ -277,7 +634,25 @@ export class RoomDurableObject extends DurableObject<Env> {
       }
 
       this.tokenMap = { [token]: hostId };
+      if (isAgentCreate) {
+        this.httpAgentLastSeen[hostId] = Date.now();
+        this.syncConnectedFlags();
+      }
       await this.persist();
+      if (isAgentCreate) {
+        return jsonResponse(
+          {
+            ok: true,
+            roomCode: req.roomCode,
+            playerId: hostId,
+            sessionToken: token,
+            humanInvitePath: `/#/join/${req.roomCode}`,
+            agentInvitePath: `/agent/join/${req.roomCode}`,
+            state: this.buildAgentView(hostId),
+          },
+          201
+        );
+      }
       return jsonResponse(
         {
           roomCode: req.roomCode,
@@ -289,14 +664,21 @@ export class RoomDurableObject extends DurableObject<Env> {
       );
     }
 
-    // 2. Join existing room
-    if (url.pathname === "/join" && request.method === "POST") {
+    // 1b. Public room summary for Agent invite page (zero spoilers)
+    if (url.pathname === "/agent/summary" && request.method === "GET") {
+      const code = url.searchParams.get("code") ?? "";
+      return jsonResponse(this.buildPublicRoomSummary(code), 200);
+    }
+
+    // 2. Join existing room (supports both standard WebSocket clients and HTTP AI Agents)
+    if ((url.pathname === "/join" || url.pathname === "/agent/join") && request.method === "POST") {
+      const isAgentJoin = url.pathname === "/agent/join";
       const st = this.getStateObj();
       if (!st) {
         return jsonResponse({ error: "房间不存在或已过期" }, 404);
       }
-      const req = (await request.json()) as { nickname?: string; takeoverOfflineSeat?: boolean };
-      const nick = (req.nickname ?? "").trim().slice(0, 16) || "新室友";
+      const req = (await request.json().catch(() => ({}))) as { nickname?: string; takeoverOfflineSeat?: boolean };
+      const nick = (req.nickname ?? "").trim().slice(0, 16) || (isAgentJoin ? "AI室友" : "新室友");
 
       this.syncConnectedFlags();
       const refreshed = this.getStateObj();
@@ -309,19 +691,30 @@ export class RoomDurableObject extends DurableObject<Env> {
             if (pid === offline.playerId) delete this.tokenMap[tk];
           }
           this.tokenMap[newToken] = offline.playerId;
+          if (isAgentJoin) this.httpAgentLastSeen[offline.playerId] = Date.now();
           refreshed.version += 1;
           refreshed.players = refreshed.players.map((p: any) =>
-            p.playerId === offline.playerId ? { ...p, nickname: nick } : p
+            p.playerId === offline.playerId ? { ...p, nickname: nick, isConnected: isAgentJoin ? true : p.isConnected } : p
           );
           this.setStateObj(refreshed);
           await this.persist();
           this.broadcastSnapshots();
-          return jsonResponse({
-            roomCode: refreshed.roomCode,
-            playerId: offline.playerId,
-            sessionToken: newToken,
-            invitePath: `/#/join/${refreshed.roomCode}`,
-          });
+          return jsonResponse(
+            isAgentJoin
+              ? {
+                  ok: true,
+                  roomCode: refreshed.roomCode,
+                  playerId: offline.playerId,
+                  sessionToken: newToken,
+                  state: this.buildAgentView(offline.playerId),
+                }
+              : {
+                  roomCode: refreshed.roomCode,
+                  playerId: offline.playerId,
+                  sessionToken: newToken,
+                  invitePath: `/#/join/${refreshed.roomCode}`,
+                }
+          );
         }
         return jsonResponse({ error: "对局已开始，且当前无离线空位可接管" }, 409);
       }
@@ -334,25 +727,217 @@ export class RoomDurableObject extends DurableObject<Env> {
       const playerId = randomId("p_");
       const token = randomId("t_");
       this.tokenMap[token] = playerId;
+      if (isAgentJoin) this.httpAgentLastSeen[playerId] = Date.now();
       refreshed.version += 1;
       refreshed.players.push({
         playerId,
         nickname: nick,
         seatIndex: refreshed.players.length,
-        isReady: false,
-        isConnected: false,
+        isReady: isAgentJoin,
+        isConnected: isAgentJoin,
         secretConditions: [],
       });
       this.setStateObj(refreshed);
       await this.persist();
       this.broadcastSnapshots();
 
-      return jsonResponse({
-        roomCode: refreshed.roomCode,
-        playerId,
-        sessionToken: token,
-        invitePath: `/#/join/${refreshed.roomCode}`,
-      });
+      return jsonResponse(
+        isAgentJoin
+          ? {
+              ok: true,
+              roomCode: refreshed.roomCode,
+              playerId,
+              sessionToken: token,
+              state: this.buildAgentView(playerId),
+            }
+          : {
+              roomCode: refreshed.roomCode,
+              playerId,
+              sessionToken: token,
+              invitePath: `/#/join/${refreshed.roomCode}`,
+            }
+      );
+    }
+
+    // 2b. HTTP Agent State & Long-Polling
+    if (url.pathname === "/agent/state" && request.method === "GET") {
+      if (!this.stateJson) return jsonResponse({ error: "房间不存在或已过期" }, 404);
+      const token = this.extractToken(request, url);
+      const playerId = this.tokenMap[token];
+      if (!playerId) return jsonResponse({ error: "无效的 sessionToken，请先调用 /join 获取" }, 401);
+
+      const wasOnline = this.getConnectedPlayerIds().has(playerId);
+      this.httpAgentLastSeen[playerId] = Date.now();
+      if (!wasOnline) {
+        await this.persist();
+        this.broadcastSnapshots();
+      }
+
+      const sinceParam = url.searchParams.get("sinceVersion");
+      const waitParam = Number(url.searchParams.get("wait") ?? "0");
+      const waitSec = Number.isFinite(waitParam) ? Math.max(0, Math.min(25, waitParam)) : 0;
+      const sinceVersion = sinceParam !== null ? Number(sinceParam) : null;
+
+      if (waitSec > 0 && sinceVersion !== null && Number.isFinite(sinceVersion)) {
+        const cur = this.getStateObj();
+        if (cur && cur.version <= sinceVersion) {
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              this.stateWaiters.delete(finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, waitSec * 1000);
+            this.stateWaiters.add(finish);
+          });
+        }
+      }
+
+      this.httpAgentLastSeen[playerId] = Date.now();
+      return jsonResponse(this.buildAgentView(playerId), 200);
+    }
+
+    // 2c. HTTP Agent Start Match (if host)
+    if (url.pathname === "/agent/start" && request.method === "POST") {
+      if (!this.stateJson) return jsonResponse({ error: "房间不存在或已过期" }, 404);
+      const body = (await request.json().catch(() => ({}))) as { token?: string };
+      const playerId = this.tokenMap[this.extractToken(request, url, body.token)];
+      if (!playerId) return jsonResponse({ error: "鉴权失败" }, 401);
+      const st = this.getStateObj();
+      if (playerId !== st.hostPlayerId) return jsonResponse({ error: "只有房主可以开始对局" }, 403);
+
+      this.httpAgentLastSeen[playerId] = Date.now();
+      const res = JSON.parse(bridge.startMatchJson(this.stateJson));
+      if (!res.ok) return jsonResponse({ ok: false, error: res.error ?? "无法开始对局" }, 400);
+      this.stateJson = res.stateJson;
+      await this.persist();
+      this.broadcastSnapshots();
+      return jsonResponse({ ok: true, state: this.buildAgentView(playerId) }, 200);
+    }
+
+    // 2d. HTTP Agent Submit Action
+    if (url.pathname === "/agent/action" && request.method === "POST") {
+      if (!this.stateJson) return jsonResponse({ error: "房间不存在或已过期" }, 404);
+      const body = (await request.json().catch(() => ({}))) as {
+        token?: string;
+        expectedVersion?: number;
+        action?: any;
+      };
+      const playerId = this.tokenMap[this.extractToken(request, url, body.token)];
+      if (!playerId) return jsonResponse({ error: "鉴权失败" }, 401);
+      this.httpAgentLastSeen[playerId] = Date.now();
+
+      const st = this.getStateObj();
+      if (body.expectedVersion !== undefined && body.expectedVersion !== st.version) {
+        return jsonResponse(
+          { ok: false, code: "STALE_VERSION", error: "状态已更新，请基于最新 state 重试", state: this.buildAgentView(playerId) },
+          409
+        );
+      }
+
+      const norm = normalizeAgentAction(body.action);
+      if (!norm.ok) {
+        return jsonResponse({ ok: false, error: norm.error, state: this.buildAgentView(playerId) }, 400);
+      }
+
+      const res = JSON.parse(bridge.submitActionJson(this.stateJson, playerId, JSON.stringify(norm.action)));
+      if (!res.ok) {
+        return jsonResponse({ ok: false, error: res.error ?? "操作不合法", state: this.buildAgentView(playerId) }, 400);
+      }
+      this.stateJson = res.stateJson;
+      await this.persist();
+      this.broadcastSnapshots();
+      return jsonResponse({ ok: true, state: this.buildAgentView(playerId) }, 200);
+    }
+
+    // 2e. HTTP Agent Submit Feedback
+    if (url.pathname === "/agent/feedback" && request.method === "POST") {
+      if (!this.stateJson) return jsonResponse({ error: "房间不存在或已过期" }, 404);
+      const body = (await request.json().catch(() => ({}))) as {
+        token?: string;
+        expectedVersion?: number;
+        reaction?: string;
+      };
+      const playerId = this.tokenMap[this.extractToken(request, url, body.token)];
+      if (!playerId) return jsonResponse({ error: "鉴权失败" }, 401);
+      this.httpAgentLastSeen[playerId] = Date.now();
+
+      const st = this.getStateObj();
+      if (body.expectedVersion !== undefined && body.expectedVersion !== st.version) {
+        return jsonResponse(
+          { ok: false, code: "STALE_VERSION", error: "状态已更新，请基于最新 state 重试", state: this.buildAgentView(playerId) },
+          409
+        );
+      }
+      const reaction = String(body.reaction ?? "").toUpperCase();
+      if (!VALID_REACTIONS.has(reaction)) {
+        return jsonResponse({ ok: false, error: "reaction 必须是 LOVE / FROWN / NEUTRAL 之一" }, 400);
+      }
+
+      const res = JSON.parse(bridge.submitReactionJson(this.stateJson, playerId, reaction));
+      if (!res.ok) {
+        return jsonResponse({ ok: false, error: res.error ?? "反馈提交失败", state: this.buildAgentView(playerId) }, 400);
+      }
+      this.stateJson = res.stateJson;
+      await this.persist();
+      this.broadcastSnapshots();
+      return jsonResponse({ ok: true, state: this.buildAgentView(playerId) }, 200);
+    }
+
+    // 2f. HTTP Agent Milestone Share
+    if (url.pathname === "/agent/milestone" && request.method === "POST") {
+      if (!this.stateJson) return jsonResponse({ error: "房间不存在或已过期" }, 404);
+      const body = (await request.json().catch(() => ({}))) as {
+        token?: string;
+        expectedVersion?: number;
+        conditionId?: string;
+        targetPlayerId?: string | null;
+      };
+      const playerId = this.tokenMap[this.extractToken(request, url, body.token)];
+      if (!playerId) return jsonResponse({ error: "鉴权失败" }, 401);
+      this.httpAgentLastSeen[playerId] = Date.now();
+
+      const st = this.getStateObj();
+      if (body.expectedVersion !== undefined && body.expectedVersion !== st.version) {
+        return jsonResponse(
+          { ok: false, code: "STALE_VERSION", error: "状态已更新，请重试", state: this.buildAgentView(playerId) },
+          409
+        );
+      }
+      if (!body.conditionId) {
+        return jsonResponse({ ok: false, error: "缺少 conditionId 字段" }, 400);
+      }
+      const res = JSON.parse(
+        bridge.submitMilestoneShareJson(this.stateJson, playerId, body.conditionId, body.targetPlayerId ?? null)
+      );
+      if (!res.ok) {
+        return jsonResponse({ ok: false, error: res.error ?? "心愿分享失败", state: this.buildAgentView(playerId) }, 400);
+      }
+      this.stateJson = res.stateJson;
+      await this.persist();
+      this.broadcastSnapshots();
+      return jsonResponse({ ok: true, state: this.buildAgentView(playerId) }, 200);
+    }
+
+    // 2g. HTTP Agent Quick Emote Broadcast (shows as floating danmaku bubble for humans!)
+    if (url.pathname === "/agent/emote" && request.method === "POST") {
+      if (!this.stateJson) return jsonResponse({ error: "房间不存在或已过期" }, 404);
+      const body = (await request.json().catch(() => ({}))) as { token?: string; emote?: string };
+      const playerId = this.tokenMap[this.extractToken(request, url, body.token)];
+      if (!playerId) return jsonResponse({ error: "鉴权失败" }, 401);
+      this.httpAgentLastSeen[playerId] = Date.now();
+      const emote = String(body.emote ?? "").toUpperCase();
+      if (!VALID_EMOTES.has(emote)) {
+        return jsonResponse({ ok: false, error: "emote 必须是 THINKING / CONFLICTED / PANIC / CELEBRATE 之一" }, 400);
+      }
+      const st = this.getStateObj();
+      const sender = st?.players?.find((p: any) => p.playerId === playerId);
+      if (!sender) return jsonResponse({ error: "玩家不在房间内" }, 404);
+      this.broadcastEmote(playerId, sender.nickname, emote);
+      return jsonResponse({ ok: true, emote }, 200);
     }
 
     // 3. WebSocket upgrade
@@ -504,19 +1089,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       case "SEND_EMOTE": {
         const sender = st.players.find((p: any) => p.playerId === playerId);
         if (!sender) return;
-        const payload = JSON.stringify({
-          type: "EMOTE_BROADCAST",
-          playerId,
-          nickname: sender.nickname,
-          emote: packet.emote,
-        });
-        for (const sock of this.ctx.getWebSockets()) {
-          try {
-            sock.send(payload);
-          } catch {
-            // ignore
-          }
-        }
+        this.broadcastEmote(playerId, sender.nickname, packet.emote);
         return;
       }
     }
@@ -545,6 +1118,108 @@ export default {
 
     if (url.pathname === "/api/health") {
       return jsonResponse({ status: "ok", service: "samedream-edge", engine: "kotlin-shared-core" });
+    }
+
+    // =========================================================================
+    // AI Agent Invite Pages & Machine-Readable Play Guide (/agent, /agent/join/{CODE})
+    // =========================================================================
+    if (url.pathname === "/agent" || url.pathname === "/agent/" || url.pathname === "/agent/skill.md") {
+      const format = (url.searchParams.get("format") ?? "").toLowerCase();
+      const accept = (request.headers.get("accept") ?? "").toLowerCase();
+      if (format === "json" || (accept.includes("application/json") && !accept.includes("text/html"))) {
+        return jsonResponse(buildAgentCatalogPayload(url.origin), 200);
+      }
+      if (
+        url.pathname === "/agent/skill.md" ||
+        format === "md" ||
+        format === "markdown" ||
+        format === "text" ||
+        ((accept.includes("text/markdown") || accept.includes("text/plain")) && !accept.includes("text/html"))
+      ) {
+        return new Response(renderAgentMarkdown(url.origin), {
+          status: 200,
+          headers: { "content-type": "text/markdown; charset=utf-8", ...CORS_HEADERS },
+        });
+      }
+      return new Response(renderAgentHtml(url.origin), {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8", ...CORS_HEADERS },
+      });
+    }
+
+    const agentJoinPageMatch = url.pathname.match(/^\/agent\/join\/([A-Za-z0-9]{4,8})(\.md)?$/);
+    if (agentJoinPageMatch && request.method === "GET") {
+      const roomCode = agentJoinPageMatch[1].toUpperCase();
+      const isMdExt = Boolean(agentJoinPageMatch[2]);
+      const stub = env.ROOMS.get(env.ROOMS.idFromName(roomCode));
+      const sumRes = await stub.fetch(`https://room/agent/summary?code=${roomCode}`, { method: "GET" });
+      const summary = (await sumRes.json()) as AgentRoomSummary;
+      const format = (url.searchParams.get("format") ?? "").toLowerCase();
+      const accept = (request.headers.get("accept") ?? "").toLowerCase();
+      if (format === "json" || (accept.includes("application/json") && !accept.includes("text/html"))) {
+        return jsonResponse({ room: summary, catalog: buildAgentCatalogPayload(url.origin) }, 200);
+      }
+      if (
+        isMdExt ||
+        format === "md" ||
+        format === "markdown" ||
+        format === "text" ||
+        ((accept.includes("text/markdown") || accept.includes("text/plain")) && !accept.includes("text/html"))
+      ) {
+        return new Response(renderAgentMarkdown(url.origin, summary), {
+          status: 200,
+          headers: { "content-type": "text/markdown; charset=utf-8", ...CORS_HEADERS },
+        });
+      }
+      return new Response(renderAgentHtml(url.origin, summary), {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8", ...CORS_HEADERS },
+      });
+    }
+
+    // =========================================================================
+    // AI Agent HTTP JSON API (/api/agent/*)
+    // =========================================================================
+    if (url.pathname === "/api/agent/catalog" && request.method === "GET") {
+      return jsonResponse(buildAgentCatalogPayload(url.origin), 200);
+    }
+
+    if (url.pathname === "/api/agent/rooms" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const roomCode = generateRoomCode();
+      const stub = env.ROOMS.get(env.ROOMS.idFromName(roomCode));
+      return stub.fetch("https://room/agent/create", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...body, roomCode }),
+      });
+    }
+
+    const agentRoomSummaryMatch = url.pathname.match(/^\/api\/agent\/rooms\/([A-Za-z0-9]{4,8})$/);
+    if (agentRoomSummaryMatch && request.method === "GET") {
+      const roomCode = agentRoomSummaryMatch[1].toUpperCase();
+      const stub = env.ROOMS.get(env.ROOMS.idFromName(roomCode));
+      return stub.fetch(`https://room/agent/summary?code=${roomCode}`, { method: "GET" });
+    }
+
+    const agentRoomActionMatch = url.pathname.match(
+      /^\/api\/agent\/rooms\/([A-Za-z0-9]{4,8})\/(join|state|start|action|feedback|milestone|emote)$/
+    );
+    if (agentRoomActionMatch) {
+      const roomCode = agentRoomActionMatch[1].toUpperCase();
+      const op = agentRoomActionMatch[2];
+      const stub = env.ROOMS.get(env.ROOMS.idFromName(roomCode));
+      const forwardUrl = `https://room/agent/${op}${url.search}`;
+      const headers = new Headers();
+      const ct = request.headers.get("content-type");
+      const auth = request.headers.get("authorization");
+      if (ct) headers.set("content-type", ct);
+      if (auth) headers.set("authorization", auth);
+      return stub.fetch(forwardUrl, {
+        method: request.method,
+        headers,
+        body: request.method === "GET" ? undefined : await request.text(),
+      });
     }
 
     if (url.pathname === "/api/levels/presets" && request.method === "GET") {

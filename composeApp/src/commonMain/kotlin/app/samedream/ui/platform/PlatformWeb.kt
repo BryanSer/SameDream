@@ -5,6 +5,8 @@ import app.samedream.core.level.LevelPackV1
 
 expect fun defaultServerBaseUrl(): String
 expect fun buildInviteUrl(roomCode: String): String
+expect fun buildAgentInviteUrl(roomCode: String): String
+expect fun buildAgentGuideUrl(): String
 expect fun buildImportUrl(encodedPayload: String): String
 expect fun copyTextToClipboard(text: String)
 expect fun openExternalUrl(url: String)

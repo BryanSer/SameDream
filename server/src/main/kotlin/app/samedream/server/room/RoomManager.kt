@@ -5,6 +5,9 @@ import app.samedream.core.level.BuiltInLevels
 import app.samedream.core.level.LevelCodec
 import app.samedream.core.level.LevelPackV1
 import app.samedream.core.model.GamePhase
+import app.samedream.core.model.PlayerAction
+import app.samedream.core.model.QuickEmote
+import app.samedream.core.model.ReactionType
 import app.samedream.protocol.*
 import app.samedream.server.storage.CommunityLevelStore
 import io.ktor.websocket.*
@@ -36,8 +39,8 @@ class RoomManager(
         return BuiltInLevels.all.first()
     }
 
-    suspend fun createRoom(req: CreateRoomRequest): RoomJoinResponse {
-        val nick = req.nickname.trim().ifBlank { "室友房主" }.take(16)
+    suspend fun createRoom(req: CreateRoomRequest, isHttpAgent: Boolean = false): RoomJoinResponse {
+        val nick = req.nickname.trim().ifBlank { if (isHttpAgent) "AI房主" else "室友房主" }.take(16)
         val level = resolveLevel(req.presetLevelId, req.communityLevelCode, req.customLevel)
         var code = generateCode()
         while (rooms.containsKey(code)) code = generateCode()
@@ -50,6 +53,7 @@ class RoomManager(
             hostPlayerId = playerId,
             hostNickname = nick,
             hostToken = token,
+            hostConnectedInitially = isHttpAgent,
             initialLevel = level,
             turnTimeoutSec = req.turnTimeoutSec,
             levelResolver = ::resolveLevel,
@@ -63,14 +67,14 @@ class RoomManager(
             roomCode = code,
             playerId = playerId,
             sessionToken = token,
-            invitePath = "/#/join/$code",
+            invitePath = if (isHttpAgent) "/agent/join/$code" else "/#/join/$code",
         )
     }
 
-    suspend fun joinRoom(roomCode: String, req: JoinRoomRequest): RoomJoinResponse {
+    suspend fun joinRoom(roomCode: String, req: JoinRoomRequest, isHttpAgent: Boolean = false): RoomJoinResponse {
         val actor = rooms[roomCode.uppercase()] ?: error("房间 $roomCode 不存在或已关闭")
-        val nick = req.nickname.trim().ifBlank { "新室友" }.take(16)
-        return actor.joinPlayer(nick, req.takeoverOfflineSeat)
+        val nick = req.nickname.trim().ifBlank { if (isHttpAgent) "AI室友" else "新室友" }.take(16)
+        return actor.joinPlayer(nick, req.takeoverOfflineSeat, isHttpAgent)
     }
 
     fun getActor(roomCode: String): RoomActor? = rooms[roomCode.uppercase()]
@@ -79,10 +83,20 @@ class RoomManager(
         (1..6).map { codeChars[rng.nextInt(codeChars.length)] }.joinToString("")
 }
 
+data class AgentOpOutcome(
+    val ok: Boolean,
+    val statusCode: Int,
+    val error: String? = null,
+    val code: String? = null,
+    val view: ProjectedPlayerView? = null,
+    val playerId: String? = null,
+)
+
 sealed interface RoomCommand {
     data class Join(
         val nickname: String,
         val takeoverOfflineSeat: Boolean,
+        val isHttpAgent: Boolean,
         val reply: CompletableDeferred<Result<RoomJoinResponse>>,
     ) : RoomCommand
 
@@ -94,6 +108,41 @@ sealed interface RoomCommand {
 
     data class DetachSession(val playerId: String, val session: WebSocketSession) : RoomCommand
     data class Packet(val playerId: String, val packet: ClientPacket) : RoomCommand
+
+    data class GetPublicState(val reply: CompletableDeferred<ServerMatchState>) : RoomCommand
+    data class AgentGetView(
+        val token: String,
+        val reply: CompletableDeferred<Pair<String, ProjectedPlayerView>?>,
+    ) : RoomCommand
+    data class AgentWaitVersion(
+        val sinceVersion: Long,
+        val waiter: CompletableDeferred<Unit>,
+    ) : RoomCommand
+    data class AgentStart(val token: String, val reply: CompletableDeferred<AgentOpOutcome>) : RoomCommand
+    data class AgentAction(
+        val token: String,
+        val expectedVersion: Long?,
+        val action: PlayerAction,
+        val reply: CompletableDeferred<AgentOpOutcome>,
+    ) : RoomCommand
+    data class AgentFeedback(
+        val token: String,
+        val expectedVersion: Long?,
+        val reaction: ReactionType,
+        val reply: CompletableDeferred<AgentOpOutcome>,
+    ) : RoomCommand
+    data class AgentMilestone(
+        val token: String,
+        val expectedVersion: Long?,
+        val conditionId: String,
+        val targetPlayerId: String?,
+        val reply: CompletableDeferred<AgentOpOutcome>,
+    ) : RoomCommand
+    data class AgentEmote(
+        val token: String,
+        val emote: QuickEmote,
+        val reply: CompletableDeferred<AgentOpOutcome>,
+    ) : RoomCommand
 }
 
 /**
@@ -105,6 +154,7 @@ class RoomActor(
     hostPlayerId: String,
     hostNickname: String,
     hostToken: String,
+    hostConnectedInitially: Boolean = false,
     initialLevel: LevelPackV1,
     turnTimeoutSec: Int?,
     private val levelResolver: (String?, String?, LevelPackV1?) -> LevelPackV1,
@@ -114,6 +164,7 @@ class RoomActor(
     private val mailbox = Channel<RoomCommand>(capacity = 64)
     private val tokenToPlayerId = mutableMapOf(hostToken to hostPlayerId)
     private val sessions = mutableMapOf<String, WebSocketSession>()
+    private val versionWaiters = mutableListOf<CompletableDeferred<Unit>>()
 
     private var state = ServerMatchState(
         roomCode = roomCode,
@@ -126,7 +177,7 @@ class RoomActor(
                 nickname = hostNickname,
                 seatIndex = 0,
                 isReady = true,
-                isConnected = false,
+                isConnected = hostConnectedInitially,
             )
         ),
     )
@@ -139,10 +190,61 @@ class RoomActor(
         }
     }
 
-    suspend fun joinPlayer(nickname: String, takeoverOfflineSeat: Boolean): RoomJoinResponse {
+    suspend fun joinPlayer(nickname: String, takeoverOfflineSeat: Boolean, isHttpAgent: Boolean = false): RoomJoinResponse {
         val deferred = CompletableDeferred<Result<RoomJoinResponse>>()
-        mailbox.send(RoomCommand.Join(nickname, takeoverOfflineSeat, deferred))
+        mailbox.send(RoomCommand.Join(nickname, takeoverOfflineSeat, isHttpAgent, deferred))
         return deferred.await().getOrThrow()
+    }
+
+    suspend fun getPublicState(): ServerMatchState {
+        val d = CompletableDeferred<ServerMatchState>()
+        mailbox.send(RoomCommand.GetPublicState(d))
+        return d.await()
+    }
+
+    suspend fun agentGetView(token: String, sinceVersion: Long? = null, waitSec: Int = 0): Pair<String, ProjectedPlayerView>? {
+        val first = CompletableDeferred<Pair<String, ProjectedPlayerView>?>()
+        mailbox.send(RoomCommand.AgentGetView(token, first))
+        val initial = first.await() ?: return null
+        if (sinceVersion != null && waitSec > 0 && initial.second.version <= sinceVersion) {
+            val waiter = CompletableDeferred<Unit>()
+            mailbox.send(RoomCommand.AgentWaitVersion(sinceVersion, waiter))
+            withTimeoutOrNull(waitSec.coerceIn(1, 25) * 1000L) { waiter.await() }
+            val second = CompletableDeferred<Pair<String, ProjectedPlayerView>?>()
+            mailbox.send(RoomCommand.AgentGetView(token, second))
+            return second.await()
+        }
+        return initial
+    }
+
+    suspend fun agentStart(token: String): AgentOpOutcome {
+        val d = CompletableDeferred<AgentOpOutcome>()
+        mailbox.send(RoomCommand.AgentStart(token, d))
+        return d.await()
+    }
+
+    suspend fun agentAction(token: String, expectedVersion: Long?, action: PlayerAction): AgentOpOutcome {
+        val d = CompletableDeferred<AgentOpOutcome>()
+        mailbox.send(RoomCommand.AgentAction(token, expectedVersion, action, d))
+        return d.await()
+    }
+
+    suspend fun agentFeedback(token: String, expectedVersion: Long?, reaction: ReactionType): AgentOpOutcome {
+        val d = CompletableDeferred<AgentOpOutcome>()
+        mailbox.send(RoomCommand.AgentFeedback(token, expectedVersion, reaction, d))
+        return d.await()
+    }
+
+    suspend fun agentMilestone(token: String, expectedVersion: Long?, conditionId: String, targetPlayerId: String?): AgentOpOutcome {
+        val d = CompletableDeferred<AgentOpOutcome>()
+        mailbox.send(RoomCommand.AgentMilestone(token, expectedVersion, conditionId, targetPlayerId, d))
+        return d.await()
+    }
+
+    suspend fun agentEmote(token: String, emote: QuickEmote): AgentOpOutcome {
+        val d = CompletableDeferred<AgentOpOutcome>()
+        mailbox.send(RoomCommand.AgentEmote(token, emote, d))
+        return d.await()
     }
 
     suspend fun attachSession(token: String, session: WebSocketSession): String? {
@@ -165,7 +267,132 @@ class RoomActor(
             is RoomCommand.AttachSession -> handleAttach(cmd)
             is RoomCommand.DetachSession -> handleDetach(cmd)
             is RoomCommand.Packet -> handlePacket(cmd.playerId, cmd.packet)
+            is RoomCommand.GetPublicState -> cmd.reply.complete(state)
+            is RoomCommand.AgentGetView -> {
+                val pid = tokenToPlayerId[cmd.token]
+                if (pid == null) cmd.reply.complete(null)
+                else {
+                    if (state.players.any { it.playerId == pid && !it.isConnected }) {
+                        state = state.copy(players = state.players.map { if (it.playerId == pid) it.copy(isConnected = true) else it })
+                        broadcastSnapshots()
+                    }
+                    cmd.reply.complete(pid to StateProjector.projectFor(state, pid))
+                }
+            }
+            is RoomCommand.AgentWaitVersion -> {
+                if (state.version > cmd.sinceVersion) cmd.waiter.complete(Unit)
+                else versionWaiters.add(cmd.waiter)
+            }
+            is RoomCommand.AgentStart -> handleAgentStart(cmd)
+            is RoomCommand.AgentAction -> handleAgentAction(cmd)
+            is RoomCommand.AgentFeedback -> handleAgentFeedback(cmd)
+            is RoomCommand.AgentMilestone -> handleAgentMilestone(cmd)
+            is RoomCommand.AgentEmote -> handleAgentEmote(cmd)
         }
+    }
+
+    private suspend fun handleAgentStart(cmd: RoomCommand.AgentStart) {
+        val pid = tokenToPlayerId[cmd.token]
+        if (pid == null) {
+            cmd.reply.complete(AgentOpOutcome(false, 401, "鉴权失败"))
+            return
+        }
+        if (pid != state.hostPlayerId) {
+            cmd.reply.complete(AgentOpOutcome(false, 403, "只有房主可以开始游戏"))
+            return
+        }
+        when (val out = MatchEngine.startMatch(state)) {
+            is EngineOutcome.Rejected -> cmd.reply.complete(AgentOpOutcome(false, 400, out.reason, view = StateProjector.projectFor(state, pid), playerId = pid))
+            is EngineOutcome.Ok -> {
+                state = out.state
+                broadcastSnapshots()
+                cmd.reply.complete(AgentOpOutcome(true, 200, view = StateProjector.projectFor(state, pid), playerId = pid))
+            }
+        }
+    }
+
+    private suspend fun handleAgentAction(cmd: RoomCommand.AgentAction) {
+        val pid = tokenToPlayerId[cmd.token]
+        if (pid == null) {
+            cmd.reply.complete(AgentOpOutcome(false, 401, "鉴权失败"))
+            return
+        }
+        if (cmd.expectedVersion != null && cmd.expectedVersion != state.version) {
+            cmd.reply.complete(AgentOpOutcome(false, 409, "状态已更新，请重试", "STALE_VERSION", StateProjector.projectFor(state, pid), pid))
+            return
+        }
+        when (val out = MatchEngine.submitAction(state, pid, cmd.action)) {
+            is EngineOutcome.Rejected -> cmd.reply.complete(AgentOpOutcome(false, 400, out.reason, view = StateProjector.projectFor(state, pid), playerId = pid))
+            is EngineOutcome.Ok -> {
+                val prevPhase = state.phase
+                state = out.state
+                if (prevPhase != state.phase && (state.phase == GamePhase.VICTORY || state.phase == GamePhase.DEFEAT)) {
+                    onMatchCompleted(state.level.meta.levelId, state.phase == GamePhase.VICTORY)
+                }
+                broadcastSnapshots()
+                cmd.reply.complete(AgentOpOutcome(true, 200, view = StateProjector.projectFor(state, pid), playerId = pid))
+            }
+        }
+    }
+
+    private suspend fun handleAgentFeedback(cmd: RoomCommand.AgentFeedback) {
+        val pid = tokenToPlayerId[cmd.token]
+        if (pid == null) {
+            cmd.reply.complete(AgentOpOutcome(false, 401, "鉴权失败"))
+            return
+        }
+        if (cmd.expectedVersion != null && cmd.expectedVersion != state.version) {
+            cmd.reply.complete(AgentOpOutcome(false, 409, "状态已更新，请重试", "STALE_VERSION", StateProjector.projectFor(state, pid), pid))
+            return
+        }
+        when (val out = MatchEngine.submitReaction(state, pid, cmd.reaction)) {
+            is EngineOutcome.Rejected -> cmd.reply.complete(AgentOpOutcome(false, 400, out.reason, view = StateProjector.projectFor(state, pid), playerId = pid))
+            is EngineOutcome.Ok -> {
+                val prevPhase = state.phase
+                state = out.state
+                if (prevPhase != state.phase && (state.phase == GamePhase.VICTORY || state.phase == GamePhase.DEFEAT)) {
+                    onMatchCompleted(state.level.meta.levelId, state.phase == GamePhase.VICTORY)
+                }
+                broadcastSnapshots()
+                cmd.reply.complete(AgentOpOutcome(true, 200, view = StateProjector.projectFor(state, pid), playerId = pid))
+            }
+        }
+    }
+
+    private suspend fun handleAgentMilestone(cmd: RoomCommand.AgentMilestone) {
+        val pid = tokenToPlayerId[cmd.token]
+        if (pid == null) {
+            cmd.reply.complete(AgentOpOutcome(false, 401, "鉴权失败"))
+            return
+        }
+        if (cmd.expectedVersion != null && cmd.expectedVersion != state.version) {
+            cmd.reply.complete(AgentOpOutcome(false, 409, "状态已更新，请重试", "STALE_VERSION", StateProjector.projectFor(state, pid), pid))
+            return
+        }
+        when (val out = MatchEngine.submitMilestoneShare(state, pid, cmd.conditionId, cmd.targetPlayerId)) {
+            is EngineOutcome.Rejected -> cmd.reply.complete(AgentOpOutcome(false, 400, out.reason, view = StateProjector.projectFor(state, pid), playerId = pid))
+            is EngineOutcome.Ok -> {
+                state = out.state
+                broadcastSnapshots()
+                cmd.reply.complete(AgentOpOutcome(true, 200, view = StateProjector.projectFor(state, pid), playerId = pid))
+            }
+        }
+    }
+
+    private suspend fun handleAgentEmote(cmd: RoomCommand.AgentEmote) {
+        val pid = tokenToPlayerId[cmd.token]
+        if (pid == null) {
+            cmd.reply.complete(AgentOpOutcome(false, 401, "鉴权失败"))
+            return
+        }
+        val sender = state.players.firstOrNull { it.playerId == pid }
+        if (sender == null) {
+            cmd.reply.complete(AgentOpOutcome(false, 404, "玩家不在房间中"))
+            return
+        }
+        val broadcast = ServerPacket.EmoteBroadcast(pid, sender.nickname, cmd.emote)
+        for (sid in sessions.keys) sendTo(sid, broadcast)
+        cmd.reply.complete(AgentOpOutcome(true, 200, playerId = pid))
     }
 
     private suspend fun handleJoin(cmd: RoomCommand.Join) {
@@ -179,7 +406,9 @@ class RoomActor(
                 state = state.copy(
                     version = state.version + 1,
                     players = state.players.map {
-                        if (it.playerId == offlineSlot.playerId) it.copy(nickname = cmd.nickname) else it
+                        if (it.playerId == offlineSlot.playerId) {
+                            it.copy(nickname = cmd.nickname, isConnected = if (cmd.isHttpAgent) true else it.isConnected)
+                        } else it
                     },
                 )
                 broadcastSnapshots()
@@ -208,8 +437,8 @@ class RoomActor(
                 playerId = playerId,
                 nickname = cmd.nickname,
                 seatIndex = seatIdx,
-                isReady = false,
-                isConnected = false,
+                isReady = cmd.isHttpAgent,
+                isConnected = cmd.isHttpAgent,
             ),
         )
         broadcastSnapshots()
@@ -345,6 +574,9 @@ class RoomActor(
         for (pid in sessions.keys.toList()) {
             sendSnapshotTo(pid)
         }
+        val waiters = versionWaiters.toList()
+        versionWaiters.clear()
+        for (w in waiters) w.complete(Unit)
     }
 
     private suspend fun sendSnapshotTo(playerId: String) {

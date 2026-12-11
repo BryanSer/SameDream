@@ -4,6 +4,7 @@ import app.samedream.core.level.BuiltInLevels
 import app.samedream.core.level.LevelCodec
 import app.samedream.core.solver.LevelSolvabilityChecker
 import app.samedream.protocol.*
+import app.samedream.server.agent.agentRoutes
 import app.samedream.server.room.RoomManager
 import app.samedream.server.storage.CommunityLevelStore
 import io.ktor.http.*
@@ -59,6 +60,7 @@ fun Application.sameDreamModule(dbPath: String = "samedream_levels.db") {
         allowHost("localhost:8081", schemes = listOf("http", "https"))
         allowHost("127.0.0.1:8080", schemes = listOf("http", "https"))
         allowHeader(HttpHeaders.ContentType)
+        allowHeader(HttpHeaders.Authorization)
         allowMethod(HttpMethod.Get)
         allowMethod(HttpMethod.Post)
         allowMethod(HttpMethod.Delete)
@@ -74,6 +76,8 @@ fun Application.sameDreamModule(dbPath: String = "samedream_levels.db") {
     }
 
     routing {
+        agentRoutes(roomManager)
+
         get("/api/health") {
             call.respond(mapOf("status" to "ok", "service" to "samedream-server"))
         }
