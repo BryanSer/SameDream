@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>同梦 · Same Dream</title>
   <meta name="license" content="CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/)" />
+  <!-- APP_PRELOADS -->
   <style>
     html, body {
       margin: 0;
@@ -13,7 +14,7 @@
       height: 100%;
       overflow: hidden;
       background-color: #FAF6F0;
-      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
     }
     #loading {
       position: fixed;
@@ -23,18 +24,49 @@
       align-items: center;
       justify-content: center;
       background: #FAF6F0;
-      color: #5C4332;
+      color: #3A271D;
       gap: 12px;
       z-index: 10;
-      transition: opacity 0.3s ease;
+      transition: opacity 0.25s ease;
     }
     .spinner {
-      width: 36px;
-      height: 36px;
+      width: 38px;
+      height: 38px;
       border: 4px solid #E8D5C0;
-      border-top-color: #E86B62;
+      border-top-color: #D65149;
       border-radius: 50%;
-      animation: spin 0.9s linear infinite;
+      animation: spin 0.85s linear infinite;
+    }
+    .progress-wrap {
+      width: min(280px, 78vw);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 7px;
+      margin-top: 4px;
+    }
+    .progress-track {
+      width: 100%;
+      height: 10px;
+      background: #EADCCB;
+      border: 1.5px solid #C5A687;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    #loading-bar-fill {
+      width: 4%;
+      height: 100%;
+      background: linear-gradient(90deg, #D65149, #E88B5A);
+      border-radius: 999px;
+      transition: width 0.14s ease-out;
+    }
+    .progress-meta {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #7D6452;
+      font-weight: 600;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
   </style>
@@ -42,9 +74,104 @@
 <body>
   <div id="loading">
     <div class="spinner"></div>
-    <div style="font-weight:700;font-size:18px;">同梦 · Same Dream</div>
-    <div style="font-size:13px;color:#8A705D;">正在推开奶油像素小屋的大门...</div>
+    <div style="font-weight:800;font-size:19px;">同梦 · Same Dream</div>
+    <div class="progress-wrap">
+      <div class="progress-track">
+        <div id="loading-bar-fill"></div>
+      </div>
+      <div class="progress-meta">
+        <span id="loading-status">正在推开奶油像素小屋的大门...</span>
+        <span id="loading-pct">0%</span>
+      </div>
+    </div>
   </div>
+  <script>
+    (function () {
+      var BUDGET = /*__APP_BYTE_BUDGET__*/13500000;
+      var nativeFetch = window.fetch ? window.fetch.bind(window) : null;
+      if (!nativeFetch) return;
+      var loadedBytes = 0;
+      var restored = false;
+
+      function updateUi(pct, statusText) {
+        var bar = document.getElementById("loading-bar-fill");
+        var pctEl = document.getElementById("loading-pct");
+        var stEl = document.getElementById("loading-status");
+        if (bar) bar.style.width = Math.max(4, Math.min(100, pct)) + "%";
+        if (pctEl) pctEl.textContent = Math.max(0, Math.min(100, pct)) + "%";
+        if (stEl && statusText) stEl.textContent = statusText;
+      }
+
+      function restoreFetch() {
+        if (restored) return;
+        restored = true;
+        window.fetch = nativeFetch;
+        if (observer) observer.disconnect();
+      }
+
+      window.__samedreamFinishLoading = function () {
+        updateUi(100, "准备就绪！");
+        var el = document.getElementById("loading");
+        restoreFetch();
+        if (el) {
+          el.style.opacity = "0";
+          setTimeout(function () {
+            if (el.parentNode) el.parentNode.removeChild(el);
+          }, 220);
+        }
+      };
+
+      var observer = new MutationObserver(function () {
+        if (!document.getElementById("loading")) {
+          restoreFetch();
+        }
+      });
+      observer.observe(document.body, { childList: true });
+
+      window.fetch = function (input, init) {
+        if (restored || !document.getElementById("loading")) {
+          restoreFetch();
+          return nativeFetch(input, init);
+        }
+        var url = typeof input === "string" ? input : (input && input.url) || "";
+        var tracked = /\.(wasm|ttf|otf|js)(\?|$)/i.test(url);
+        if (!tracked) {
+          return nativeFetch(input, init);
+        }
+        return nativeFetch(input, init).then(function (res) {
+          if (!res || !res.ok || !res.body || typeof ReadableStream === "undefined") {
+            return res;
+          }
+          var reader = res.body.getReader();
+          var stream = new ReadableStream({
+            pull: function (controller) {
+              return reader.read().then(function (chunk) {
+                if (chunk.done) {
+                  controller.close();
+                  return;
+                }
+                if (chunk.value) {
+                  loadedBytes += chunk.value.byteLength;
+                  var pct = Math.min(99, Math.round((loadedBytes / BUDGET) * 100));
+                  var status = pct >= 90 ? "正在初始化像素画板..." : "正在加载游戏核心与字库...";
+                  updateUi(pct, status);
+                  controller.enqueue(chunk.value);
+                }
+              });
+            },
+            cancel: function (reason) {
+              return reader.cancel(reason);
+            }
+          });
+          return new Response(stream, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: res.headers
+          });
+        });
+      };
+    })();
+  </script>
   <script src="samedreamWeb.js"></script>
 </body>
 </html>
