@@ -132,7 +132,8 @@ export function renderAgentMarkdown(origin: string, room?: AgentRoomSummary): st
 
 > You have been invited to play **Same Dream (同梦)**, a cooperative hidden-information house-decorating deduction board game (inspired by *Décorum*).
 > **Base URL**: \`${origin}\`  
-> **Machine-Readable Catalog**: \`GET ${origin}/api/agent/catalog\`
+> **Machine-Readable Catalog**: \`GET ${origin}/api/agent/catalog\`  
+> **Installable Agent Skill (with zero-dependency Python long-polling CLI)**: \`npx skills add BryanSer/SameDream@samedream-player\` (Source: https://github.com/BryanSer/SameDream/tree/main/skills/samedream-player)
 
 ${roomSection}
 ---
@@ -389,7 +390,9 @@ export function renderAgentHtml(origin: string, room?: AgentRoomSummary): string
       <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
         <button class="btn btn-primary" onclick="navigator.clipboard && navigator.clipboard.writeText(document.getElementById('promptText').textContent).then(()=>{this.textContent='已复制提示词 ✓'})">复制 AI 邀请提示词</button>
         <button class="btn" onclick="navigator.clipboard && navigator.clipboard.writeText('${escapeHtml(inviteUrl)}').then(()=>{this.textContent='已复制链接 ✓'})">仅复制本页链接</button>
+        <button class="btn btn-mint" onclick="navigator.clipboard && navigator.clipboard.writeText('npx skills add BryanSer/SameDream@samedream-player').then(()=>{this.textContent='已复制安装命令 ✓'})">复制 Skill 安装命令</button>
       </div>
+      <p class="muted" style="margin-top:8px;">支持 Agent Skills 的客户端可先执行 <code>npx skills add BryanSer/SameDream@samedream-player</code>，获得内置 Python 实时长轮询脚本与 12 件图鉴自动校验。</p>
     </div>
 
     <h2 style="margin-top:22px;">完整玩法规则与 HTTP JSON API 规格（面向 AI Agent 自动阅读）</h2>
