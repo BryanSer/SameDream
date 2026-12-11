@@ -379,6 +379,7 @@ export function renderAgentHtml(origin: string, room?: AgentRoomSummary): string
         <a class="btn btn-primary" href="${escapeHtml(humanUrl)}">打开人类玩家界面</a>
         <a class="btn btn-mint" href="${escapeHtml(mdUrl)}">纯 Markdown 规格</a>
         <a class="btn" href="${escapeHtml(origin)}/api/agent/catalog">JSON 目录</a>
+        <a class="btn" href="https://github.com/BryanSer/SameDream" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
       </div>
     </header>
 

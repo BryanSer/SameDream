@@ -504,9 +504,19 @@ private fun LobbyScreen(
                         .padding(end = 10.dp),
                 )
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    OutlinedButton(
+                        onClick = { openExternalUrl("https://github.com/BryanSer/SameDream") },
+                        colors = E3ButtonStyles.secondaryColors(),
+                        border = E3ButtonStyles.secondaryBorder(true),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp),
+                    ) {
+                        Text("GitHub", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
                     OutlinedButton(
                         onClick = { openExternalUrl(buildAgentGuideUrl()) },
                         colors = E3ButtonStyles.secondaryColors(),
@@ -664,7 +674,7 @@ private fun AboutScreen(
                 )
             }
 
-            // Card 3: Open-Source License (CC BY-SA 4.0)
+            // Card 3: Open-Source Repository & License (CC BY-SA 4.0)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -674,10 +684,17 @@ private fun AboutScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = "开源协议：CC BY-SA 4.0",
+                    text = "开源仓库与协议：CC BY-SA 4.0",
                     fontSize = if (isWide) 16.sp else 14.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     color = E3Colors.InkBrown,
+                )
+                Text(
+                    text = "项目代码、像素美术与 AI Agent Skill 已全部开源：https://github.com/BryanSer/SameDream",
+                    fontSize = if (isWide) 13.sp else 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = E3Colors.InkBrown,
+                    lineHeight = 19.sp,
                 )
                 Text(
                     text = "本项目的原创代码、像素美术与文档均采用 Creative Commons Attribution-ShareAlike 4.0 International（知识共享 署名-相同方式共享 4.0 国际许可协议）开源。你可以自由共享、修改和二次创作，前提是保留合理署名并以相同许可协议分享衍生作品。",
@@ -685,12 +702,25 @@ private fun AboutScreen(
                     color = E3Colors.MutedBrown,
                     lineHeight = 19.sp,
                 )
-                Button(
-                    onClick = { openExternalUrl("https://creativecommons.org/licenses/by-sa/4.0/deed.zh-hans") },
-                    colors = E3ButtonStyles.primaryColors(E3Colors.MintGreen),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("查看 CC BY-SA 4.0 协议详情", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                    Button(
+                        onClick = { openExternalUrl("https://github.com/BryanSer/SameDream") },
+                        colors = E3ButtonStyles.primaryColors(E3Colors.InkBrown),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+                    ) {
+                        Text("访问 GitHub 仓库", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
+                    Button(
+                        onClick = { openExternalUrl("https://creativecommons.org/licenses/by-sa/4.0/deed.zh-hans") },
+                        colors = E3ButtonStyles.primaryColors(E3Colors.MintGreen),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+                    ) {
+                        Text("查看 CC BY-SA 4.0 协议详情", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
                 }
             }
         }
