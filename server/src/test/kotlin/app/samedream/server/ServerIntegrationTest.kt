@@ -176,5 +176,29 @@ class ServerIntegrationTest {
             setBody("""{"emote":"CELEBRATE"}""")
         }
         assertEquals(HttpStatusCode.OK, emoteRes.status)
+
+        // 9. Verify global statistics tracked PV, match start, and agent visits accurately
+        val pvRes = http.post("/api/stats/event") {
+            contentType(ContentType.Application.Json)
+            setBody(StatsEventRequest(event = "pv"))
+        }
+        assertEquals(HttpStatusCode.OK, pvRes.status)
+        val afterPv = pvRes.body<GlobalStats>()
+        assertEquals(1L, afterPv.pageViews)
+        assertEquals(1L, afterPv.totalMatches)
+        // createRoom (1) + /agent/join (1) + /api/agent/catalog (1) + /join (1) = 4
+        assertEquals(4L, afterPv.agentVisits)
+
+        val tutRes = http.post("/api/stats/event") {
+            contentType(ContentType.Application.Json)
+            setBody(StatsEventRequest(event = "tutorial_match"))
+        }
+        assertEquals(HttpStatusCode.OK, tutRes.status)
+        val afterTut = tutRes.body<GlobalStats>()
+        assertEquals(2L, afterTut.totalMatches)
+
+        val getStatsRes = http.get("/api/stats")
+        assertEquals(HttpStatusCode.OK, getStatsRes.status)
+        assertEquals(afterTut, getStatsRes.body<GlobalStats>())
     }
 }

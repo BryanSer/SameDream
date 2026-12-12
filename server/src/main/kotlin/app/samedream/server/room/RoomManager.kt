@@ -57,6 +57,9 @@ class RoomManager(
             initialLevel = level,
             turnTimeoutSec = req.turnTimeoutSec,
             levelResolver = ::resolveLevel,
+            onMatchStarted = {
+                levelStore.incrementGlobalStat("total_matches")
+            },
             onMatchCompleted = { levelId, cleared ->
                 if (levelId.startsWith("LV-")) levelStore.recordPlay(levelId, cleared)
             },
@@ -158,6 +161,7 @@ class RoomActor(
     initialLevel: LevelPackV1,
     turnTimeoutSec: Int?,
     private val levelResolver: (String?, String?, LevelPackV1?) -> LevelPackV1,
+    private val onMatchStarted: () -> Unit,
     private val onMatchCompleted: (String, Boolean) -> Unit,
     scope: CoroutineScope,
 ) {
@@ -305,6 +309,7 @@ class RoomActor(
             is EngineOutcome.Rejected -> cmd.reply.complete(AgentOpOutcome(false, 400, out.reason, view = StateProjector.projectFor(state, pid), playerId = pid))
             is EngineOutcome.Ok -> {
                 state = out.state
+                runCatching { onMatchStarted() }
                 broadcastSnapshots()
                 cmd.reply.complete(AgentOpOutcome(true, 200, view = StateProjector.projectFor(state, pid), playerId = pid))
             }
@@ -507,7 +512,11 @@ class RoomActor(
                     sendTo(playerId, ServerPacket.ErrorNotice("NOT_HOST", "只有房主可以开始游戏"))
                     return
                 }
-                applyOutcome(playerId, MatchEngine.startMatch(state))
+                val startOutcome = MatchEngine.startMatch(state)
+                if (startOutcome is EngineOutcome.Ok) {
+                    runCatching { onMatchStarted() }
+                }
+                applyOutcome(playerId, startOutcome)
             }
 
             is ClientPacket.PerformAction -> {

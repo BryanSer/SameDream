@@ -76,10 +76,32 @@ fun Application.sameDreamModule(dbPath: String = "samedream_levels.db") {
     }
 
     routing {
-        agentRoutes(roomManager)
+        agentRoutes(roomManager) {
+            store.incrementGlobalStat("agent_visits")
+        }
 
         get("/api/health") {
             call.respond(mapOf("status" to "ok", "service" to "samedream-server"))
+        }
+
+        get("/api/stats") {
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            call.respond(store.getGlobalStats())
+        }
+
+        post("/api/stats/event") {
+            val req = runCatching { call.receive<StatsEventRequest>() }.getOrNull()
+            val metric = when (req?.event?.trim()?.lowercase()) {
+                "pv" -> "page_views"
+                "tutorial_match" -> "total_matches"
+                else -> null
+            }
+            if (metric == null) {
+                call.respond(HttpStatusCode.BadRequest, mapOf("error" to "不支持的统计事件类型"))
+                return@post
+            }
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            call.respond(store.incrementGlobalStat(metric))
         }
 
         // Built-in levels metadata only (zero spoilers!)

@@ -3,8 +3,10 @@ package app.samedream.ui.session
 import app.samedream.core.level.LevelCodec
 import app.samedream.core.level.LevelPackV1
 import app.samedream.protocol.CommunityLevelSummary
+import app.samedream.protocol.GlobalStats
 import app.samedream.protocol.PublishLevelRequest
 import app.samedream.protocol.PublishLevelResponse
+import app.samedream.protocol.StatsEventRequest
 import io.ktor.client.*
 import io.ktor.client.call.*
 import io.ktor.client.plugins.contentnegotiation.*
@@ -45,5 +47,22 @@ class CommunityLevelClient {
             error("发布未通过验关或网络繁忙，请稍后再试")
         }
         res.body<PublishLevelResponse>()
+    }
+
+    suspend fun getGlobalStats(serverBaseUrl: String): Result<GlobalStats> = runCatching {
+        val base = serverBaseUrl.trimEnd('/')
+        val res = http.get("$base/api/stats")
+        if (!res.status.isSuccess()) error("无法拉取全局统计")
+        res.body<GlobalStats>()
+    }
+
+    suspend fun recordStatsEvent(serverBaseUrl: String, event: String): Result<GlobalStats> = runCatching {
+        val base = serverBaseUrl.trimEnd('/')
+        val res = http.post("$base/api/stats/event") {
+            contentType(ContentType.Application.Json)
+            setBody(StatsEventRequest(event = event))
+        }
+        if (!res.status.isSuccess()) error("统计上报失败")
+        res.body<GlobalStats>()
     }
 }

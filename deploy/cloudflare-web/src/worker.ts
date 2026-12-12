@@ -115,15 +115,27 @@ function normalizeAgentAction(raw: any): { ok: true; action: any } | { ok: false
   return { ok: true, action: { ...raw, type } };
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   const text = typeof body === "string" ? body : JSON.stringify(body);
   return new Response(text, {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
       ...CORS_HEADERS,
+      ...(extraHeaders ?? {}),
     },
   });
+}
+
+const VALID_STAT_METRICS = new Set(["page_views", "total_matches", "agent_visits"]);
+
+async function incrementGlobalStat(env: Env, metric: "page_views" | "total_matches" | "agent_visits"): Promise<void> {
+  try {
+    const catalog = env.CATALOG.get(env.CATALOG.idFromName("global-plaza-v1"));
+    await catalog.fetch(`https://catalog/stats/inc?metric=${metric}`, { method: "POST" });
+  } catch {
+    // Never let analytics fail gameplay or page delivery
+  }
 }
 
 export interface Env {
@@ -159,12 +171,54 @@ export class LevelCatalogDurableObject extends DurableObject<Env> {
         created_at_ms INTEGER NOT NULL
       )
     `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS global_stats (
+        metric_key TEXT PRIMARY KEY,
+        count INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL DEFAULT 0
+      )
+    `);
     this.initialized = true;
+  }
+
+  private readStats() {
+    const rows = this.ctx.storage.sql
+      .exec(`SELECT metric_key, count FROM global_stats`)
+      .toArray();
+    const map: Record<string, number> = {};
+    for (const r of rows as any[]) {
+      map[String(r.metric_key)] = Number(r.count) || 0;
+    }
+    return {
+      pageViews: map["page_views"] ?? 0,
+      totalMatches: map["total_matches"] ?? 0,
+      agentVisits: map["agent_visits"] ?? 0,
+    };
   }
 
   async fetch(request: Request): Promise<Response> {
     this.ensureTable();
     const url = new URL(request.url);
+
+    if (url.pathname === "/stats" && request.method === "GET") {
+      return jsonResponse(this.readStats(), 200, { "cache-control": "no-store" });
+    }
+
+    if (url.pathname === "/stats/inc" && request.method === "POST") {
+      const metric = (url.searchParams.get("metric") ?? "").trim();
+      if (!VALID_STAT_METRICS.has(metric)) {
+        return jsonResponse({ error: "invalid metric" }, 400);
+      }
+      const now = Date.now();
+      this.ctx.storage.sql.exec(
+        `INSERT INTO global_stats (metric_key, count, updated_at_ms)
+         VALUES (?, 1, ?)
+         ON CONFLICT(metric_key) DO UPDATE SET count = count + 1, updated_at_ms = excluded.updated_at_ms`,
+        metric,
+        now
+      );
+      return jsonResponse(this.readStats(), 200, { "cache-control": "no-store" });
+    }
 
     if (url.pathname === "/list" && request.method === "GET") {
       const rows = this.ctx.storage.sql
@@ -814,6 +868,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       if (!res.ok) return jsonResponse({ ok: false, error: res.error ?? "无法开始对局" }, 400);
       this.stateJson = res.stateJson;
       await this.persist();
+      await incrementGlobalStat(this.env, "total_matches");
       this.broadcastSnapshots();
       return jsonResponse({ ok: true, state: this.buildAgentView(playerId) }, 200);
     }
@@ -849,6 +904,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       }
       this.stateJson = res.stateJson;
       await this.persist();
+      await incrementGlobalStat(this.env, "total_matches");
       this.broadcastSnapshots();
       return jsonResponse({ ok: true, state: this.buildAgentView(playerId) }, 200);
     }
@@ -883,6 +939,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       }
       this.stateJson = res.stateJson;
       await this.persist();
+      await incrementGlobalStat(this.env, "total_matches");
       this.broadcastSnapshots();
       return jsonResponse({ ok: true, state: this.buildAgentView(playerId) }, 200);
     }
@@ -918,6 +975,7 @@ export class RoomDurableObject extends DurableObject<Env> {
       }
       this.stateJson = res.stateJson;
       await this.persist();
+      await incrementGlobalStat(this.env, "total_matches");
       this.broadcastSnapshots();
       return jsonResponse({ ok: true, state: this.buildAgentView(playerId) }, 200);
     }
@@ -1006,6 +1064,7 @@ export class RoomDurableObject extends DurableObject<Env> {
         }
         this.stateJson = res.stateJson;
         await this.persist();
+        await incrementGlobalStat(this.env, "total_matches");
         this.broadcastSnapshots();
         return;
       }
@@ -1121,9 +1180,36 @@ export default {
     }
 
     // =========================================================================
+    // Global Site / Match / Agent Statistics (/api/stats, /api/stats/event)
+    // =========================================================================
+    if (url.pathname === "/api/stats" && request.method === "GET") {
+      const catalog = env.CATALOG.get(env.CATALOG.idFromName("global-plaza-v1"));
+      return catalog.fetch("https://catalog/stats", { method: "GET" });
+    }
+
+    if (url.pathname === "/api/stats/event" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as { event?: string };
+      const ev = String(body.event ?? "").trim().toLowerCase();
+      const metric =
+        ev === "pv"
+          ? "page_views"
+          : ev === "tutorial_match"
+            ? "total_matches"
+            : null;
+      if (!metric) {
+        return jsonResponse({ error: "不支持的统计事件类型" }, 400);
+      }
+      const catalog = env.CATALOG.get(env.CATALOG.idFromName("global-plaza-v1"));
+      return catalog.fetch(`https://catalog/stats/inc?metric=${metric}`, { method: "POST" });
+    }
+
+    // =========================================================================
     // AI Agent Invite Pages & Machine-Readable Play Guide (/agent, /agent/join/{CODE})
     // =========================================================================
     if (url.pathname === "/agent" || url.pathname === "/agent/" || url.pathname === "/agent/skill.md") {
+      if (request.method === "GET") {
+        await incrementGlobalStat(env, "agent_visits");
+      }
       const format = (url.searchParams.get("format") ?? "").toLowerCase();
       const accept = (request.headers.get("accept") ?? "").toLowerCase();
       if (format === "json" || (accept.includes("application/json") && !accept.includes("text/html"))) {
@@ -1149,6 +1235,7 @@ export default {
 
     const agentJoinPageMatch = url.pathname.match(/^\/agent\/join\/([A-Za-z0-9]{4,8})(\.md)?$/);
     if (agentJoinPageMatch && request.method === "GET") {
+      await incrementGlobalStat(env, "agent_visits");
       const roomCode = agentJoinPageMatch[1].toUpperCase();
       const isMdExt = Boolean(agentJoinPageMatch[2]);
       const stub = env.ROOMS.get(env.ROOMS.idFromName(roomCode));
@@ -1181,10 +1268,12 @@ export default {
     // AI Agent HTTP JSON API (/api/agent/*)
     // =========================================================================
     if (url.pathname === "/api/agent/catalog" && request.method === "GET") {
+      await incrementGlobalStat(env, "agent_visits");
       return jsonResponse(buildAgentCatalogPayload(url.origin), 200);
     }
 
     if (url.pathname === "/api/agent/rooms" && request.method === "POST") {
+      await incrementGlobalStat(env, "agent_visits");
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       const roomCode = generateRoomCode();
       const stub = env.ROOMS.get(env.ROOMS.idFromName(roomCode));
@@ -1197,6 +1286,7 @@ export default {
 
     const agentRoomSummaryMatch = url.pathname.match(/^\/api\/agent\/rooms\/([A-Za-z0-9]{4,8})$/);
     if (agentRoomSummaryMatch && request.method === "GET") {
+      await incrementGlobalStat(env, "agent_visits");
       const roomCode = agentRoomSummaryMatch[1].toUpperCase();
       const stub = env.ROOMS.get(env.ROOMS.idFromName(roomCode));
       return stub.fetch(`https://room/agent/summary?code=${roomCode}`, { method: "GET" });
@@ -1208,6 +1298,9 @@ export default {
     if (agentRoomActionMatch) {
       const roomCode = agentRoomActionMatch[1].toUpperCase();
       const op = agentRoomActionMatch[2];
+      if (op === "join" && request.method === "POST") {
+        await incrementGlobalStat(env, "agent_visits");
+      }
       const stub = env.ROOMS.get(env.ROOMS.idFromName(roomCode));
       const forwardUrl = `https://room/agent/${op}${url.search}`;
       const headers = new Headers();

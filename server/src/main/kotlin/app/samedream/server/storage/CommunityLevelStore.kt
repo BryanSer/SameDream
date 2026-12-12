@@ -3,6 +3,7 @@ package app.samedream.server.storage
 import app.samedream.core.level.LevelCodec
 import app.samedream.core.level.LevelPackV1
 import app.samedream.protocol.CommunityLevelSummary
+import app.samedream.protocol.GlobalStats
 import java.security.MessageDigest
 import java.sql.Connection
 import java.sql.DriverManager
@@ -28,8 +29,53 @@ class CommunityLevelStore(dbPath: String = "samedream_levels.db") {
                     )
                     """.trimIndent()
                 )
+                st.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS global_stats (
+                        metric_key TEXT PRIMARY KEY,
+                        count INTEGER NOT NULL DEFAULT 0,
+                        updated_at INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
             }
         }
+    }
+
+    fun getGlobalStats(): GlobalStats = withConnection { conn ->
+        readGlobalStats(conn)
+    }
+
+    fun incrementGlobalStat(metricKey: String): GlobalStats = withConnection { conn ->
+        val now = System.currentTimeMillis()
+        conn.prepareStatement(
+            """
+            INSERT INTO global_stats(metric_key, count, updated_at)
+            VALUES (?, 1, ?)
+            ON CONFLICT(metric_key) DO UPDATE SET count = count + 1, updated_at = excluded.updated_at
+            """.trimIndent()
+        ).use { ps ->
+            ps.setString(1, metricKey)
+            ps.setLong(2, now)
+            ps.executeUpdate()
+        }
+        readGlobalStats(conn)
+    }
+
+    private fun readGlobalStats(conn: Connection): GlobalStats {
+        val counts = mutableMapOf<String, Long>()
+        conn.createStatement().use { st ->
+            st.executeQuery("SELECT metric_key, count FROM global_stats").use { rs ->
+                while (rs.next()) {
+                    counts[rs.getString(1)] = rs.getLong(2)
+                }
+            }
+        }
+        return GlobalStats(
+            pageViews = counts["page_views"] ?: 0L,
+            totalMatches = counts["total_matches"] ?: 0L,
+            agentVisits = counts["agent_visits"] ?: 0L,
+        )
     }
 
     fun publish(level: LevelPackV1): Pair<String, String> {

@@ -56,6 +56,18 @@ data class PublishLevelResponse(
 )
 
 @Serializable
+data class GlobalStats(
+    val pageViews: Long = 0L,
+    val totalMatches: Long = 0L,
+    val agentVisits: Long = 0L,
+)
+
+@Serializable
+data class StatsEventRequest(
+    val event: String,
+)
+
+@Serializable
 sealed interface ClientPacket {
     @Serializable
     @SerialName("PING")

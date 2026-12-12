@@ -237,17 +237,23 @@ $roomInfo
 """.trimIndent()
 }
 
-fun Route.agentRoutes(roomManager: RoomManager) {
+fun Route.agentRoutes(
+    roomManager: RoomManager,
+    onAgentVisit: () -> Unit = {},
+) {
     get("/agent") {
+        runCatching { onAgentVisit() }
         val origin = call.publicOrigin()
         val md = renderKtorAgentMarkdown(origin, null, null)
         call.respondText(md, ContentType.Text.Plain.withCharset(Charsets.UTF_8))
     }
     get("/agent/skill.md") {
+        runCatching { onAgentVisit() }
         val origin = call.publicOrigin()
         call.respondText(renderKtorAgentMarkdown(origin, null, null), ContentType.Text.Plain.withCharset(Charsets.UTF_8))
     }
     get("/agent/join/{code}") {
+        runCatching { onAgentVisit() }
         val code = call.parameters["code"]?.uppercase() ?: return@get call.respond(HttpStatusCode.BadRequest)
         val actor = roomManager.getActor(code)
         val st = actor?.getPublicState()
@@ -256,6 +262,7 @@ fun Route.agentRoutes(roomManager: RoomManager) {
     }
 
     get("/api/agent/catalog") {
+        runCatching { onAgentVisit() }
         call.respondText(
             LevelCodec.json.encodeToString(JsonObject.serializer(), buildCatalogJson(call.publicOrigin())),
             ContentType.Application.Json,
@@ -263,6 +270,7 @@ fun Route.agentRoutes(roomManager: RoomManager) {
     }
 
     post("/api/agent/rooms") {
+        runCatching { onAgentVisit() }
         val req = runCatching { call.receive<CreateRoomRequest>() }.getOrDefault(CreateRoomRequest(nickname = "AI房主"))
         val join = roomManager.createRoom(req, isHttpAgent = true)
         val actor = roomManager.getActor(join.roomCode)!!
@@ -280,6 +288,7 @@ fun Route.agentRoutes(roomManager: RoomManager) {
     }
 
     post("/api/agent/rooms/{code}/join") {
+        runCatching { onAgentVisit() }
         val code = call.parameters["code"]?.uppercase() ?: return@post call.respond(HttpStatusCode.BadRequest)
         val req = runCatching { call.receive<JoinRoomRequest>() }.getOrDefault(JoinRoomRequest(nickname = "AI室友"))
         val join = roomManager.joinRoom(code, req, isHttpAgent = true)

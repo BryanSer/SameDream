@@ -31,6 +31,7 @@ import app.samedream.core.level.RandomLevelConfig
 import app.samedream.core.level.RandomLevelGenerator
 import app.samedream.core.model.*
 import app.samedream.protocol.CommunityLevelSummary
+import app.samedream.protocol.GlobalStats
 import app.samedream.ui.assets.E3Assets
 import app.samedream.ui.board.GameBoardFeedbackOverlay
 import app.samedream.ui.board.HouseBoard
@@ -101,6 +102,8 @@ fun SameDreamApp(
         var tutorialCompleted by remember { mutableStateOf(isTutorialCompletedLocally()) }
         var communityLevels by remember { mutableStateOf<List<CommunityLevelSummary>>(emptyList()) }
         var isLoadingCommunity by remember { mutableStateOf(false) }
+        var globalStats by remember { mutableStateOf<GlobalStats?>(null) }
+        var hasRecordedPv by remember { mutableStateOf(false) }
         var lobbyNotice by remember { mutableStateOf<String?>(null) }
 
         var selectedLevel by remember { mutableStateOf(BuiltInLevels.all.first()) }
@@ -121,8 +124,26 @@ fun SameDreamApp(
             }
         }
 
+        fun refreshStats() {
+            scope.launch {
+                communityClient.getGlobalStats(serverUrl).onSuccess { stats ->
+                    globalStats = stats
+                }
+            }
+        }
+
         LaunchedEffect(serverUrl) {
             refreshCommunity()
+            if (!hasRecordedPv) {
+                hasRecordedPv = true
+                communityClient.recordStatsEvent(serverUrl, "pv")
+                    .onSuccess { globalStats = it }
+                    .onFailure {
+                        communityClient.getGlobalStats(serverUrl).onSuccess { globalStats = it }
+                    }
+            } else {
+                refreshStats()
+            }
         }
 
         LaunchedEffect(initialImportPayload, initialCommunityLevelCode) {
@@ -165,6 +186,7 @@ fun SameDreamApp(
             when (page) {
                 AppPage.LOBBY -> LobbyScreen(
                     tutorialCompleted = tutorialCompleted,
+                    globalStats = globalStats,
                     officialLevels = BuiltInLevels.all,
                     myCustomLevels = myCustomLevels,
                     communityLevels = communityLevels,
@@ -178,7 +200,13 @@ fun SameDreamApp(
                     errorBanner = session.errorBanner,
                     noticeBanner = lobbyNotice,
                     isConnecting = session.isConnecting,
-                    onStartTutorial = { controller.startInteractiveTutorial(nickname) },
+                    onStartTutorial = {
+                        scope.launch {
+                            communityClient.recordStatsEvent(serverUrl, "tutorial_match")
+                                .onSuccess { globalStats = it }
+                        }
+                        controller.startInteractiveTutorial(nickname)
+                    },
                     onNicknameChange = { nickname = it },
                     onServerUrlChange = { serverUrl = it },
                     onJoinCodeChange = { joinCodeInput = it.uppercase() },
@@ -231,7 +259,11 @@ fun SameDreamApp(
                 )
 
                 AppPage.ABOUT -> AboutScreen(
-                    onBack = { page = AppPage.LOBBY },
+                    globalStats = globalStats,
+                    onBack = {
+                        page = AppPage.LOBBY
+                        refreshStats()
+                    },
                 )
 
                 AppPage.STUDIO_IMPORT -> VisualLevelStudioScreen(
@@ -270,8 +302,15 @@ fun SameDreamApp(
                                 tutorialCompleted = isTutorialCompletedLocally()
                                 controller.disconnect()
                                 page = AppPage.LOBBY
+                                refreshStats()
                             },
-                            onRestartTutorial = { controller.startInteractiveTutorial(nickname) },
+                            onRestartTutorial = {
+                                scope.launch {
+                                    communityClient.recordStatsEvent(serverUrl, "tutorial_match")
+                                        .onSuccess { globalStats = it }
+                                }
+                                controller.startInteractiveTutorial(nickname)
+                            },
                             onOpenStudioFromTutorial = {
                                 tutorialCompleted = isTutorialCompletedLocally()
                                 controller.disconnect()
@@ -306,6 +345,7 @@ fun SameDreamApp(
 @Composable
 private fun LobbyScreen(
     tutorialCompleted: Boolean,
+    globalStats: GlobalStats?,
     officialLevels: List<LevelPackV1>,
     myCustomLevels: List<LevelPackV1>,
     communityLevels: List<CommunityLevelSummary>,
@@ -360,7 +400,13 @@ private fun LobbyScreen(
                 color = E3Colors.MutedBrown,
                 textAlign = TextAlign.Center,
             )
-            Spacer(Modifier.height(if (isWide) 16.dp else 10.dp))
+            Spacer(Modifier.height(if (isWide) 10.dp else 8.dp))
+            GlobalStatsStrip(
+                stats = globalStats,
+                isCompact = !isWide,
+                modifier = Modifier.widthIn(max = 1040.dp),
+            )
+            Spacer(Modifier.height(if (isWide) 14.dp else 10.dp))
 
             TutorialLobbyBanner(
                 completed = tutorialCompleted,
@@ -550,7 +596,132 @@ private fun LobbyScreen(
 }
 
 @Composable
+private fun GlobalStatsStrip(
+    stats: GlobalStats?,
+    isCompact: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(if (isCompact) 6.dp else 10.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        GlobalStatPill(
+            label = "网站访问 (PV)",
+            value = stats?.pageViews?.let(::formatStatCount) ?: "—",
+            accentColor = E3Colors.SkyBlue,
+            isCompact = isCompact,
+            modifier = if (isCompact) Modifier.weight(1f) else Modifier,
+        )
+        GlobalStatPill(
+            label = "游戏对局",
+            value = stats?.totalMatches?.let(::formatStatCount) ?: "—",
+            accentColor = E3Colors.PositiveGreen,
+            isCompact = isCompact,
+            modifier = if (isCompact) Modifier.weight(1f) else Modifier,
+        )
+        GlobalStatPill(
+            label = "Agent 访问",
+            value = stats?.agentVisits?.let(::formatStatCount) ?: "—",
+            accentColor = E3Colors.GoldAccent,
+            isCompact = isCompact,
+            modifier = if (isCompact) Modifier.weight(1f) else Modifier,
+        )
+    }
+}
+
+@Composable
+private fun GlobalStatPill(
+    label: String,
+    value: String,
+    accentColor: Color,
+    isCompact: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    if (isCompact) {
+        Column(
+            modifier = modifier
+                .background(E3Colors.CardSurface, RoundedCornerShape(12.dp))
+                .border(1.2.dp, E3Colors.CardBorder, RoundedCornerShape(12.dp))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .background(accentColor, CircleShape),
+                )
+                Text(
+                    text = label,
+                    fontSize = 10.sp,
+                    color = E3Colors.MutedBrown,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = value,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = E3Colors.InkBrown,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    } else {
+        Row(
+            modifier = modifier
+                .background(E3Colors.CardSurface, RoundedCornerShape(999.dp))
+                .border(1.2.dp, E3Colors.CardBorder, RoundedCornerShape(999.dp))
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .background(accentColor, CircleShape),
+            )
+            Text(
+                text = label,
+                fontSize = 11.5.sp,
+                color = E3Colors.MutedBrown,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Text(
+                text = value,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = E3Colors.InkBrown,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+private fun formatStatCount(value: Long): String {
+    val digits = value.coerceAtLeast(0L).toString()
+    if (digits.length <= 3) return digits
+    val sb = StringBuilder()
+    for (i in digits.indices) {
+        val remaining = digits.length - i
+        if (i > 0 && remaining % 3 == 0) sb.append(',')
+        sb.append(digits[i])
+    }
+    return sb.toString()
+}
+
+@Composable
 private fun AboutScreen(
+    globalStats: GlobalStats?,
     onBack: () -> Unit,
 ) {
     BoxWithConstraints(
@@ -589,6 +760,12 @@ private fun AboutScreen(
             }
 
             // Card 1: Original Board Game Attribution
+            GlobalStatsStrip(
+                stats = globalStats,
+                isCompact = !isWide,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
